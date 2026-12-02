@@ -646,6 +646,14 @@ export class NetworkSinkEvaluator {
       const referer = getHeaderCaseInsensitive(params.request.headers, 'referer');
       if (referer !== undefined) {
         sourceOrigin = tryNormalizeOrigin(referer) ?? sourceOrigin;
+      } else {
+        const originHdr = getHeaderCaseInsensitive(
+          params.request.headers,
+          'origin',
+        );
+        if (originHdr !== undefined && originHdr !== 'null') {
+          sourceOrigin = tryNormalizeOrigin(originHdr) ?? sourceOrigin;
+        }
       }
     }
 

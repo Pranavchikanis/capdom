@@ -18,6 +18,7 @@ import {
 } from './cdp-types.js';
 import { ROOT_SESSION_KEY, SessionRegistry } from './session-state.js';
 import { INTERNAL_CDP_ID_BASE, SinkBridge } from './sink-bridge.js';
+import type { PendingNativeInvocation } from './webmcp-bridge.js';
 
 export { INTERNAL_CDP_ID_BASE };
 
@@ -64,6 +65,10 @@ interface ConnectionContext {
   clientChain: Promise<void>;
   readonly pendingNavigations: Map<number, PendingNavigation>;
   readonly pendingInspectedResponses: Map<number, PendingInspectedResponse>;
+  readonly pendingNativeInvokes: Map<
+    number,
+    Omit<PendingNativeInvocation, 'invocationId'>
+  >;
   readonly remappedClientIds: Map<number, number>;
   readonly inFlightSurrogateIds: Set<number>;
   readonly pendingAgentAttachTargets: Map<string, number>;
@@ -129,6 +134,7 @@ export class CapDomMitmServer {
   private readonly sinkBridge: SinkBridge;
   private readonly connections = new Set<ConnectionContext>();
   private readonly latencySamplesNs: number[] = [];
+  private readonly coldStartupSamplesNs: number[] = [];
 
   private httpServer: http.Server | null = null;
   private wss: WebSocketServer | null = null;
@@ -157,6 +163,7 @@ export class CapDomMitmServer {
       approvalGate: this.approvalGate,
       getAuditLogger: () => this.auditLogger,
       recordLatencyNs: (ns) => this.recordLatencyNs(ns),
+      recordColdStartupNs: (ns) => this.recordColdStartupNs(ns),
     });
   }
 
@@ -186,6 +193,14 @@ export class CapDomMitmServer {
 
   getLatencySamplesNs(): readonly number[] {
     return [...this.latencySamplesNs];
+  }
+
+  getColdStartupStats(): LatencyStats {
+    return computeLatencyStatsFromSamples(this.coldStartupSamplesNs);
+  }
+
+  getColdStartupSamplesNs(): readonly number[] {
+    return [...this.coldStartupSamplesNs];
   }
 
   async flushAuditLog(): Promise<void> {
@@ -433,6 +448,10 @@ export class CapDomMitmServer {
       clientChain: Promise.resolve(),
       pendingNavigations: new Map<number, PendingNavigation>(),
       pendingInspectedResponses: new Map<number, PendingInspectedResponse>(),
+      pendingNativeInvokes: new Map<
+        number,
+        Omit<PendingNativeInvocation, 'invocationId'>
+      >(),
       remappedClientIds: new Map<number, number>(),
       inFlightSurrogateIds: new Set<number>(),
       pendingAgentAttachTargets: new Map<string, number>(),
@@ -527,6 +546,15 @@ export class CapDomMitmServer {
       resolvedUrl,
     );
 
+    const recordSteadyLatency = (): void => {
+      const totalNs = process.hrtime.bigint() - startNs;
+      const steadyNs =
+        totalNs > mediation.excludedWaitNs
+          ? totalNs - mediation.excludedWaitNs
+          : 0n;
+      this.recordLatencyNs(steadyNs);
+    };
+
     if (mediation.decision === 'DENY') {
       const errResp = buildCdpErrorResponse(
         parsed.id,
@@ -537,7 +565,7 @@ export class CapDomMitmServer {
       if (conn.clientWs.readyState === WebSocket.OPEN) {
         conn.clientWs.send(JSON.stringify(errResp));
       }
-      this.recordLatencyNs(process.hrtime.bigint() - startNs);
+      recordSteadyLatency();
       return;
     }
 
@@ -558,7 +586,30 @@ export class CapDomMitmServer {
       if (conn.clientWs.readyState === WebSocket.OPEN) {
         conn.clientWs.send(JSON.stringify(synthetic));
       }
-      this.recordLatencyNs(process.hrtime.bigint() - startNs);
+      recordSteadyLatency();
+      return;
+    }
+
+    if (mediation.decision === 'SYNTHESIZE_RESULT') {
+      if (
+        mediation.syntheticEvents !== undefined &&
+        conn.clientWs.readyState === WebSocket.OPEN
+      ) {
+        for (const synEvt of mediation.syntheticEvents) {
+          conn.clientWs.send(JSON.stringify(synEvt));
+        }
+      }
+      const synthetic: Record<string, unknown> = {
+        id: parsed.id,
+        result: mediation.syntheticResult ?? {},
+      };
+      if (parsed.sessionId !== undefined) {
+        synthetic.sessionId = parsed.sessionId;
+      }
+      if (conn.clientWs.readyState === WebSocket.OPEN) {
+        conn.clientWs.send(JSON.stringify(synthetic));
+      }
+      recordSteadyLatency();
       return;
     }
 
@@ -589,6 +640,10 @@ export class CapDomMitmServer {
       });
     }
 
+    if (mediation.pendingNativeInvoke !== undefined) {
+      conn.pendingNativeInvokes.set(upstreamId, mediation.pendingNativeInvoke);
+    }
+
     if (mediation.inspectResponse) {
       const originForFilter =
         resolvedOrigin ??
@@ -607,7 +662,7 @@ export class CapDomMitmServer {
       conn.upstreamWs.send(frameText);
     }
 
-    this.recordLatencyNs(process.hrtime.bigint() - startNs);
+    recordSteadyLatency();
   }
 
   private prepareUpstreamClientFrame(
@@ -705,6 +760,25 @@ export class CapDomMitmServer {
             true,
           );
         }
+      }
+    }
+
+    const pendingNativeInvoke = conn.pendingNativeInvokes.get(resp.id);
+    if (pendingNativeInvoke !== undefined) {
+      conn.pendingNativeInvokes.delete(resp.id);
+      if (
+        'result' in resp &&
+        typeof resp.result.invocationId === 'string' &&
+        resp.result.invocationId.length > 0
+      ) {
+        this.sinkBridge.webMcpBridge.registerNativeInvocation(
+          resp.result.invocationId,
+          pendingNativeInvoke,
+        );
+      } else {
+        this.sinkBridge.webMcpBridge.abortPendingNativeInvokeSetup(
+          pendingNativeInvoke,
+        );
       }
     }
 
@@ -824,7 +898,13 @@ export class CapDomMitmServer {
       }
     }
 
-    if (evt.method === 'Page.frameNavigated' && isRecord(evt.params?.frame)) {
+    if (evt.method === 'Page.frameAttached') {
+      const frameId =
+        typeof evt.params?.frameId === 'string' ? evt.params.frameId : undefined;
+      if (frameId !== undefined) {
+        this.sessionRegistry.registerFrameId(evt.sessionId, frameId);
+      }
+    } else if (evt.method === 'Page.frameNavigated' && isRecord(evt.params?.frame)) {
       const frame = evt.params.frame;
       const frameId = typeof frame.id === 'string' ? frame.id : 'main';
       const url = typeof frame.url === 'string' ? frame.url : '';
@@ -898,12 +978,31 @@ export class CapDomMitmServer {
       return;
     }
 
+    let outboundRaw = rawText;
+    if (evt.method.startsWith('WebMCP.')) {
+      const filteredEvt =
+        this.sinkBridge.webMcpBridge.filterUpstreamWebMcpEvent(
+          evt,
+          conn.boundTargetId,
+        );
+      if (filteredEvt === null) {
+        return;
+      }
+      if (filteredEvt !== evt) {
+        outboundRaw = JSON.stringify(filteredEvt);
+      }
+    }
+
     if (conn.clientWs.readyState === WebSocket.OPEN) {
-      conn.clientWs.send(rawText);
+      conn.clientWs.send(outboundRaw);
     }
   }
 
   private recordLatencyNs(elapsedNs: bigint): void {
     this.latencySamplesNs.push(Number(elapsedNs));
+  }
+
+  private recordColdStartupNs(elapsedNs: bigint): void {
+    this.coldStartupSamplesNs.push(Number(elapsedNs));
   }
 }

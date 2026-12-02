@@ -9,6 +9,7 @@ export interface SessionRecord {
   readonly sessionId: string;
   targetId: string;
   targetType: string;
+  topLevelTargetId: string;
   url: string;
   currentOrigin: string;
   readonly isInternal: boolean;
@@ -29,6 +30,7 @@ export interface RegisterSessionOptions {
 
 interface TargetMeta {
   targetType: string;
+  topLevelTargetId: string;
   url: string;
   currentOrigin: string;
 }
@@ -42,6 +44,7 @@ export class SessionRegistry {
   private readonly sessionsByTargetId = new Map<string, Set<string>>();
   private readonly targetTaintFsms = new Map<string, SessionTaintFSM>();
   private readonly targetFrameOrigins = new Map<string, Map<string, string>>();
+  private readonly frameToTargetId = new Map<string, string>();
   private readonly targetMeta = new Map<string, TargetMeta>();
 
   registerSession(options: RegisterSessionOptions): SessionRecord {
@@ -55,18 +58,39 @@ export class SessionRegistry {
     const targetType =
       options.targetType ?? existing?.targetType ?? knownMeta?.targetType ?? 'page';
 
+    const parentRecord =
+      options.parentSessionId !== undefined
+        ? this.sessionsById.get(options.parentSessionId)
+        : undefined;
+    const resolvedTopTargetId =
+      targetType === 'iframe' &&
+      parentRecord !== undefined &&
+      parentRecord.topLevelTargetId !== 'browser'
+        ? parentRecord.topLevelTargetId
+        : (knownMeta?.topLevelTargetId ?? options.targetId);
+
     if (options.targetId !== 'browser' && options.targetId !== 'unknown') {
       const existingMeta = this.targetMeta.get(options.targetId);
       if (existingMeta === undefined) {
         this.targetMeta.set(options.targetId, {
           targetType,
+          topLevelTargetId: resolvedTopTargetId,
           url,
           currentOrigin: normalizedOrigin,
         });
-      } else if (url !== 'about:blank' && existingMeta.url === 'about:blank') {
-        existingMeta.url = url;
-        existingMeta.currentOrigin = normalizedOrigin;
-        existingMeta.targetType = targetType;
+      } else {
+        if (url !== 'about:blank' && existingMeta.url === 'about:blank') {
+          existingMeta.url = url;
+          existingMeta.currentOrigin = normalizedOrigin;
+          existingMeta.targetType = targetType;
+        }
+        if (
+          targetType === 'iframe' &&
+          parentRecord !== undefined &&
+          parentRecord.topLevelTargetId !== 'browser'
+        ) {
+          existingMeta.topLevelTargetId = parentRecord.topLevelTargetId;
+        }
       }
     }
 
@@ -84,6 +108,9 @@ export class SessionRegistry {
     if (existing !== undefined) {
       existing.targetId = options.targetId;
       existing.targetType = targetType;
+      existing.topLevelTargetId =
+        this.targetMeta.get(options.targetId)?.topLevelTargetId ??
+        resolvedTopTargetId;
       existing.url = this.targetMeta.get(options.targetId)?.url ?? url;
       existing.currentOrigin =
         this.targetMeta.get(options.targetId)?.currentOrigin ?? normalizedOrigin;
@@ -96,6 +123,7 @@ export class SessionRegistry {
       sessionId: options.sessionId,
       targetId: options.targetId,
       targetType: meta?.targetType ?? targetType,
+      topLevelTargetId: meta?.topLevelTargetId ?? resolvedTopTargetId,
       url: meta?.url ?? url,
       currentOrigin: meta?.currentOrigin ?? normalizedOrigin,
       isInternal: options.isInternal ?? false,
@@ -151,6 +179,7 @@ export class SessionRegistry {
     } else if (targetId !== 'browser' && targetId !== 'unknown') {
       this.targetMeta.set(targetId, {
         targetType: targetType ?? 'page',
+        topLevelTargetId: targetId,
         url,
         currentOrigin: normalized,
       });
@@ -172,6 +201,22 @@ export class SessionRegistry {
     }
   }
 
+  registerFrameId(
+    sessionId: string | undefined,
+    frameId: string,
+    url?: string,
+    isTopFrame = false,
+  ): void {
+    const key = sessionId ?? ROOT_SESSION_KEY;
+    const record = this.sessionsById.get(key);
+    if (record !== undefined && record.targetId !== 'browser' && record.targetId !== 'unknown') {
+      this.frameToTargetId.set(frameId, record.targetId);
+    }
+    if (url !== undefined && url.length > 0) {
+      this.updateFrameOrigin(sessionId, frameId, url, isTopFrame);
+    }
+  }
+
   updateFrameOrigin(
     sessionId: string | undefined,
     frameId: string,
@@ -182,6 +227,9 @@ export class SessionRegistry {
     const record = this.sessionsById.get(key) ?? this.ensureRootSession();
     const origin = normalizeUrlToOrigin(url);
     record.frameOrigins.set(frameId, origin);
+    if (record.targetId !== 'browser' && record.targetId !== 'unknown') {
+      this.frameToTargetId.set(frameId, record.targetId);
+    }
     if (isTopFrame || record.frameOrigins.size === 1) {
       record.url = url;
       record.currentOrigin = origin;
@@ -190,6 +238,70 @@ export class SessionRegistry {
       }
     }
     return origin;
+  }
+
+  getSessionByFrameId(frameId: string | undefined): SessionRecord | undefined {
+    if (frameId === undefined || frameId.length === 0) {
+      return undefined;
+    }
+    const targetId = this.frameToTargetId.get(frameId);
+    if (targetId !== undefined) {
+      const byTarget = this.getByTargetId(targetId);
+      if (byTarget.length > 0) {
+        return byTarget[0];
+      }
+    }
+    for (const rec of this.sessionsById.values()) {
+      if (rec.frameOrigins.has(frameId)) {
+        return rec;
+      }
+    }
+    return undefined;
+  }
+
+  getFrameOrigin(
+    frameId: string | undefined,
+    sessionId?: string,
+  ): string | undefined {
+    if (frameId === undefined || frameId.length === 0) {
+      return undefined;
+    }
+    const direct = this.getSession(sessionId)?.frameOrigins.get(frameId);
+    if (direct !== undefined) {
+      return direct;
+    }
+    const targetId = this.frameToTargetId.get(frameId);
+    if (targetId !== undefined) {
+      return this.targetFrameOrigins.get(targetId)?.get(frameId);
+    }
+    return undefined;
+  }
+
+  getTopLevelTargetId(
+    sessionId?: string,
+    targetId?: string,
+  ): string | undefined {
+    if (targetId !== undefined && targetId !== 'browser' && targetId !== 'unknown') {
+      return this.targetMeta.get(targetId)?.topLevelTargetId ?? targetId;
+    }
+    if (sessionId !== undefined) {
+      const rec = this.sessionsById.get(sessionId);
+      if (rec !== undefined) {
+        return rec.topLevelTargetId;
+      }
+    }
+    return undefined;
+  }
+
+  getTopLevelOrigin(
+    sessionId?: string,
+    targetId?: string,
+  ): string | undefined {
+    const topTargetId = this.getTopLevelTargetId(sessionId, targetId);
+    if (topTargetId !== undefined) {
+      return this.targetMeta.get(topTargetId)?.currentOrigin;
+    }
+    return this.getSession(sessionId)?.currentOrigin;
   }
 
   getSession(sessionId: string | undefined): SessionRecord | undefined {

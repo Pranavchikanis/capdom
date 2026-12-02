@@ -663,6 +663,21 @@ export function evaluatePolicy(
     );
   }
 
+  // 4a2. Empty about:blank target/tab creation (carries 0 egress bytes and inherits taint)
+  if (
+    request.targetUrl === 'about:blank' &&
+    !isMutating &&
+    (request.cdpMethod === 'Target.createTarget' ||
+      request.cdpMethod === 'Page.navigate')
+  ) {
+    return makeVerdict(
+      'ATTENUATE',
+      'TIER4_TAINTED_INTERNAL_BLANK',
+      `Allowed empty about:blank target under ${taintState.mode} (taint preserved)`,
+      { redactSecretPatterns: true },
+    );
+  }
+
   // 4b. Passive third-party asset host load under taint -> ATTENUATE
   const sourceGrant =
     sourceOrigin !== undefined

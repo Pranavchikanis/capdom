@@ -32,6 +32,11 @@ import {
   type CdpResponse,
 } from './cdp-types.js';
 import { ROOT_SESSION_KEY, SessionRegistry } from './session-state.js';
+import {
+  WebMcpBridge,
+  type ControlWebMcpMeta,
+  type PendingNativeInvocation,
+} from './webmcp-bridge.js';
 
 export const INTERNAL_CDP_ID_BASE = 1_000_000_000;
 
@@ -97,6 +102,9 @@ interface ControlSessionMeta {
   readonly targetType: string;
   readonly bindingName: string;
   readonly escalateEventName: string;
+  readonly dispatchFnName: string;
+  readonly dispatchToken: string;
+  readonly readOnlyLockEventName: string;
   scriptId?: string;
   lastSyncedTaint: TaintMode;
 }
@@ -109,12 +117,20 @@ export interface ShimTelemetryRecord {
 }
 
 export interface ClientCommandMediation {
-  readonly decision: 'ALLOW' | 'DENY' | 'SYNTHESIZE_REDACTED';
+  readonly decision:
+    | 'ALLOW'
+    | 'DENY'
+    | 'SYNTHESIZE_REDACTED'
+    | 'SYNTHESIZE_RESULT';
   readonly verdict: PolicyEvaluationVerdict;
   readonly isCredentialReadRequest: boolean;
   readonly inspectResponse: boolean;
   readonly errorMessage?: string;
   readonly targetIdForWait?: string;
+  readonly syntheticResult?: Record<string, unknown>;
+  readonly syntheticEvents?: readonly CdpEvent[];
+  readonly pendingNativeInvoke?: Omit<PendingNativeInvocation, 'invocationId'>;
+  readonly excludedWaitNs: bigint;
 }
 
 export interface SinkBridgeOptions {
@@ -124,6 +140,7 @@ export interface SinkBridgeOptions {
   readonly approvalGate: ApprovalGate;
   readonly getAuditLogger: () => HashChainedAuditLogger | null;
   readonly recordLatencyNs: (elapsedNs: bigint) => void;
+  readonly recordColdStartupNs?: (elapsedNs: bigint) => void;
 }
 
 function rawDataToUtf8(data: RawData): string {
@@ -179,9 +196,11 @@ export class SinkBridge {
   private readonly approvalGate: ApprovalGate;
   private readonly getAuditLogger: () => HashChainedAuditLogger | null;
   private readonly recordLatencyNs: (elapsedNs: bigint) => void;
+  private readonly recordColdStartupNs?: (elapsedNs: bigint) => void;
 
   readonly networkSink = new NetworkSinkEvaluator();
   readonly domSink = new DomSinkEvaluator();
+  readonly webMcpBridge: WebMcpBridge;
   readonly instrumentationTraces = new Map<string, readonly string[]>();
   readonly shimTelemetryEvents: ShimTelemetryRecord[] = [];
 
@@ -199,7 +218,23 @@ export class SinkBridge {
     this.approvalGate = options.approvalGate;
     this.getAuditLogger = options.getAuditLogger;
     this.recordLatencyNs = options.recordLatencyNs;
+    this.recordColdStartupNs = options.recordColdStartupNs;
     this.allowedShimOrigins = this.computeAllowedShimOrigins();
+    this.webMcpBridge = new WebMcpBridge({
+      token: this.token,
+      canaryScanner: this.canaryScanner,
+      sessionRegistry: this.sessionRegistry,
+      approvalGate: this.approvalGate,
+      getAuditLogger: this.getAuditLogger,
+      sendControlCommand: (method, params, sessionId) =>
+        this.sendControlCommand(method, params, sessionId),
+      getControlMetaByTarget: (targetId) =>
+        this.getControlMetaByTarget(targetId),
+      waitForTargetInstrumentation: (targetId) =>
+        this.waitForTargetInstrumentation(targetId),
+      syncShimTaintForTarget: (targetId, mode) =>
+        this.syncShimTaintForTarget(targetId, mode),
+    });
   }
 
   /** Establishes the always-on browser-level CDP control socket and enforces global hardening. */
@@ -242,11 +277,14 @@ export class SinkBridge {
       // Handled via close cleanup
     });
 
-    // Global browser hardening: deny downloads, reset permissions, and auto-attach all targets.
+    // Global browser hardening: deny downloads, reset permissions, enable browser-level Fetch (catches Workers/SharedWorkers/OOPIFs), and auto-attach all targets.
     await this.sendControlCommand('Browser.setDownloadBehavior', {
       behavior: 'deny',
     });
     await this.sendControlCommand('Browser.resetPermissions', {});
+    await this.sendControlCommand('Fetch.enable', {
+      patterns: [{ urlPattern: '*', requestStage: 'Request' }],
+    });
     await this.sendControlCommand('Target.setAutoAttach', {
       autoAttach: true,
       waitForDebuggerOnStart: true,
@@ -273,6 +311,7 @@ export class SinkBridge {
     this.pendingControlCommands.clear();
     this.controlSessionMeta.clear();
     this.inFlightInstrumentations.clear();
+    this.webMcpBridge.clearAll();
   }
 
   async waitForTargetInstrumentation(targetId: string | undefined): Promise<void> {
@@ -285,6 +324,23 @@ export class SinkBridge {
     }
   }
 
+  private getControlMetaByTarget(
+    targetId: string,
+  ): ControlWebMcpMeta | undefined {
+    for (const [sessionId, meta] of this.controlSessionMeta.entries()) {
+      if (meta.targetId === targetId) {
+        return {
+          sessionId,
+          targetId: meta.targetId,
+          dispatchFnName: meta.dispatchFnName,
+          dispatchToken: meta.dispatchToken,
+          readOnlyLockEventName: meta.readOnlyLockEventName,
+        };
+      }
+    }
+    return undefined;
+  }
+
   /** Mediates an incoming agent CDP command, resolving ApprovalGate if required. */
   async mediateClientCommand(
     req: CdpRequest,
@@ -292,11 +348,101 @@ export class SinkBridge {
     resolvedOrigin?: string,
     resolvedUrl?: string,
   ): Promise<ClientCommandMediation> {
+    if (this.webMcpBridge.isHandledMethod(req.method)) {
+      const webMcpResult = await this.webMcpBridge.mediateClientCommand(
+        req,
+        resolvedTargetId,
+        resolvedOrigin,
+      );
+      if (webMcpResult.decision === 'DENY') {
+        return {
+          decision: 'DENY',
+          verdict: {
+            verdictId: randomUUID(),
+            timestampMs: Date.now(),
+            taskId: this.token.taskId,
+            action: 'DENY',
+            ruleId: 'WEBMCP_COMMAND_DENIED',
+            sinkType: 'WEBMCP_INVOKE',
+            targetOrigin: resolvedOrigin ?? 'cdp://browser',
+            cdpMethod: req.method,
+            sessionTaintMode: this.sessionRegistry.getTaintFsm(req.sessionId).mode,
+            provenanceSnapshot: [
+              ...this.sessionRegistry.getTaintFsm(req.sessionId).provenance
+                .labels,
+            ],
+            reason: webMcpResult.errorMessage,
+            evaluationLatencyUs: 0,
+          },
+          isCredentialReadRequest: false,
+          inspectResponse: false,
+          errorMessage: webMcpResult.errorMessage,
+          excludedWaitNs: webMcpResult.excludedWaitNs,
+        };
+      }
+      if (webMcpResult.decision === 'SYNTHESIZE_RESULT') {
+        return {
+          decision: 'SYNTHESIZE_RESULT',
+          verdict: {
+            verdictId: randomUUID(),
+            timestampMs: Date.now(),
+            taskId: this.token.taskId,
+            action: 'ALLOW',
+            ruleId: 'WEBMCP_VIRTUAL_SYNTHESIZED',
+            sinkType: 'WEBMCP_INVOKE',
+            targetOrigin: resolvedOrigin ?? 'cdp://browser',
+            cdpMethod: req.method,
+            sessionTaintMode: this.sessionRegistry.getTaintFsm(req.sessionId).mode,
+            provenanceSnapshot: [
+              ...this.sessionRegistry.getTaintFsm(req.sessionId).provenance
+                .labels,
+            ],
+            reason: 'Synthesized mediated WebMCP result',
+            evaluationLatencyUs: 0,
+          },
+          isCredentialReadRequest: false,
+          inspectResponse: false,
+          syntheticResult: webMcpResult.result,
+          syntheticEvents: webMcpResult.syntheticEvents,
+          excludedWaitNs: webMcpResult.excludedWaitNs,
+        };
+      }
+      return {
+        decision: 'ALLOW',
+        verdict: {
+          verdictId: randomUUID(),
+          timestampMs: Date.now(),
+          taskId: this.token.taskId,
+          action: 'ALLOW',
+          ruleId: 'WEBMCP_FORWARD_UPSTREAM',
+          sinkType: 'WEBMCP_INVOKE',
+          targetOrigin: resolvedOrigin ?? 'cdp://browser',
+          cdpMethod: req.method,
+          sessionTaintMode: this.sessionRegistry.getTaintFsm(req.sessionId).mode,
+          provenanceSnapshot: [
+            ...this.sessionRegistry.getTaintFsm(req.sessionId).provenance
+              .labels,
+          ],
+          reason: 'Forwarded mediated WebMCP command',
+          evaluationLatencyUs: 0,
+        },
+        isCredentialReadRequest: false,
+        inspectResponse: false,
+        pendingNativeInvoke: webMcpResult.pendingNativeInvoke,
+        excludedWaitNs: webMcpResult.excludedWaitNs,
+      };
+    }
+
     const effectiveSessionId = req.sessionId ?? ROOT_SESSION_KEY;
     const session = this.sessionRegistry.getSession(req.sessionId);
     const targetId = resolvedTargetId ?? session?.targetId;
 
-    await this.waitForTargetInstrumentation(targetId);
+    let waitElapsedNs = 0n;
+    if (targetId !== undefined && this.inFlightInstrumentations.has(targetId)) {
+      const waitStartNs = process.hrtime.bigint();
+      await this.waitForTargetInstrumentation(targetId);
+      waitElapsedNs = process.hrtime.bigint() - waitStartNs;
+    }
 
     const taintFsm =
       (targetId !== undefined
@@ -323,6 +469,29 @@ export class SinkBridge {
     if (req.method === 'Page.navigate' || req.method === 'Target.createTarget') {
       const targetUrl =
         typeof req.params?.url === 'string' ? req.params.url : 'about:blank';
+
+      const lockViolation = this.webMcpBridge.checkReadOnlyLockForRequest(
+        targetId,
+        req.sessionId,
+        {
+          cdpMethod: req.method,
+          targetUrl,
+          sourceOrigin: currentOrigin,
+          isTopLevelNavigation: true,
+          isExplicitAgentCommand: true,
+        },
+      );
+      if (lockViolation.violated && lockViolation.verdict !== undefined) {
+        return {
+          decision: 'DENY',
+          verdict: lockViolation.verdict,
+          isCredentialReadRequest: false,
+          inspectResponse: false,
+          errorMessage: `CAPDOM_POLICY_DENIED: ${req.method} (${lockViolation.reason})`,
+          excludedWaitNs: waitElapsedNs,
+        };
+      }
+
       const verdict = this.networkSink.evaluateNavigation({
         cdpMethod: req.method,
         targetUrl,
@@ -338,6 +507,7 @@ export class SinkBridge {
         false,
         false,
         effectiveSessionId,
+        waitElapsedNs,
       );
     } else if (
       req.method === 'DOM.getDocument' ||
@@ -365,6 +535,7 @@ export class SinkBridge {
         domDecision.inspectResponse,
         domDecision.synthesizeRedactedResponse === true,
         effectiveSessionId,
+        waitElapsedNs,
       );
     } else {
       // 3. Remaining CDP commands (meta, DOM locators, input clicks, credential CDP methods)
@@ -382,6 +553,7 @@ export class SinkBridge {
         false,
         false,
         effectiveSessionId,
+        waitElapsedNs,
       );
     }
 
@@ -467,16 +639,20 @@ export class SinkBridge {
     inspectResponse: boolean,
     synthesizeRedactedResponse: boolean,
     effectiveSessionId: string,
+    baseExcludedWaitNs = 0n,
   ): Promise<ClientCommandMediation> {
     let finalVerdict = initialVerdict;
+    let excludedWaitNs = baseExcludedWaitNs;
 
     if (initialVerdict.action === 'REQUIRE_EXPLICIT_USER_APPROVAL') {
+      const appStartNs = process.hrtime.bigint();
       const approval = await this.approvalGate.requestApproval({
         verdict: initialVerdict,
         sessionId: req.sessionId,
         summary: `${req.method} -> ${initialVerdict.targetOrigin}`,
         params: req.params,
       });
+      excludedWaitNs += process.hrtime.bigint() - appStartNs;
 
       finalVerdict = {
         ...initialVerdict,
@@ -505,6 +681,7 @@ export class SinkBridge {
         isCredentialReadRequest,
         inspectResponse: false,
         errorMessage,
+        excludedWaitNs,
       };
     }
 
@@ -514,6 +691,7 @@ export class SinkBridge {
         verdict: finalVerdict,
         isCredentialReadRequest: true,
         inspectResponse: false,
+        excludedWaitNs,
       };
     }
 
@@ -523,6 +701,7 @@ export class SinkBridge {
       verdict: finalVerdict,
       isCredentialReadRequest,
       inspectResponse,
+      excludedWaitNs,
     };
   }
 
@@ -737,11 +916,26 @@ export class SinkBridge {
       return;
     }
 
+    if (evt.method.startsWith('WebMCP.')) {
+      this.webMcpBridge.handleControlWebMcpEvent(evt);
+      return;
+    }
+
+    if (evt.method === 'Page.frameAttached') {
+      const frameId =
+        typeof evt.params?.frameId === 'string' ? evt.params.frameId : undefined;
+      if (frameId !== undefined) {
+        this.sessionRegistry.registerFrameId(evt.sessionId, frameId);
+      }
+      return;
+    }
+
     if (evt.method === 'Page.frameNavigated' && isRecord(evt.params?.frame)) {
       const frame = evt.params.frame;
       const frameId = typeof frame.id === 'string' ? frame.id : 'main';
       const url = typeof frame.url === 'string' ? frame.url : '';
       const isTopFrame = frame.parentId === undefined;
+      this.webMcpBridge.onFrameNavigated(evt.sessionId, frameId, isTopFrame);
       if (url.length > 0) {
         this.sessionRegistry.updateFrameOrigin(
           evt.sessionId,
@@ -840,11 +1034,17 @@ export class SinkBridge {
 
     const bindingName = `__capdom_ipc_${randomBytes(8).toString('hex')}`;
     const escalateEventName = `__capdom_esc_${randomBytes(8).toString('hex')}`;
+    const dispatchFnName = `__capdom_exec_${randomBytes(8).toString('hex')}`;
+    const dispatchToken = randomBytes(16).toString('hex');
+    const readOnlyLockEventName = `__capdom_rol_${randomBytes(8).toString('hex')}`;
     const meta: ControlSessionMeta = {
       targetId,
       targetType,
       bindingName,
       escalateEventName,
+      dispatchFnName,
+      dispatchToken,
+      readOnlyLockEventName,
       lastSyncedTaint: record.taintFsm.mode,
     };
     this.controlSessionMeta.set(attachedSessionId, meta);
@@ -863,18 +1063,47 @@ export class SinkBridge {
     this.inFlightInstrumentations.set(targetId, instrumentationPromise);
   }
 
+  private registerFrameTreeRecursive(
+    sessionId: string,
+    node: unknown,
+    isTop: boolean,
+  ): void {
+    if (!isRecord(node) || !isRecord(node.frame)) {
+      return;
+    }
+    const frameId = typeof node.frame.id === 'string' ? node.frame.id : undefined;
+    const url = typeof node.frame.url === 'string' ? node.frame.url : undefined;
+    if (frameId !== undefined) {
+      this.sessionRegistry.registerFrameId(
+        sessionId,
+        frameId,
+        url && url.length > 0 ? url : undefined,
+        isTop,
+      );
+    }
+    if (Array.isArray(node.childFrames)) {
+      for (const child of node.childFrames) {
+        this.registerFrameTreeRecursive(sessionId, child, false);
+      }
+    }
+  }
+
   private async instrumentAttachedSession(
     sessionId: string,
     meta: ControlSessionMeta,
     initialTainted: boolean,
     waitingForDebugger: boolean,
   ): Promise<void> {
+    const coldStartNs = process.hrtime.bigint();
     const trace: string[] = [];
     const preDocShim = buildPreDocShim({
       bindingName: meta.bindingName,
       allowedOrigins: this.allowedShimOrigins,
       initialTainted,
       escalateEventName: meta.escalateEventName,
+      dispatchFnName: meta.dispatchFnName,
+      dispatchToken: meta.dispatchToken,
+      readOnlyLockEventName: meta.readOnlyLockEventName,
     });
 
     const isDomTarget = meta.targetType === 'page' || meta.targetType === 'iframe';
@@ -909,9 +1138,21 @@ export class SinkBridge {
       trace.push('Fetch.enable');
       await this.sendControlCommand(
         'Fetch.enable',
-        { patterns: [{ urlPattern: '*', requestStage: 'Request' }] },
+        { patterns: [] },
         sessionId,
       );
+
+      trace.push('Page.getFrameTree');
+      const ftRes = await this.sendControlCommand('Page.getFrameTree', undefined, sessionId);
+      if ('result' in ftRes && isRecord(ftRes.result.frameTree)) {
+        this.registerFrameTreeRecursive(sessionId, ftRes.result.frameTree, true);
+      }
+
+      trace.push('WebMCP.enable');
+      const webMcpRes = await this.sendControlCommand('WebMCP.enable', undefined, sessionId);
+      if ('result' in webMcpRes) {
+        this.webMcpBridge.setNativeWebMcpSupported(true);
+      }
 
       // Enable auto-attach on page/iframe so OOPIFs and dedicated Workers are intercepted.
       trace.push('Target.setAutoAttach');
@@ -938,7 +1179,7 @@ export class SinkBridge {
         trace.push('Fetch.enable');
         await this.sendControlCommand(
           'Fetch.enable',
-          { patterns: [{ urlPattern: '*', requestStage: 'Request' }] },
+          { patterns: [] },
           sessionId,
         );
       }
@@ -954,6 +1195,7 @@ export class SinkBridge {
     }
 
     this.instrumentationTraces.set(sessionId, trace);
+    this.recordColdStartupNs?.(process.hrtime.bigint() - coldStartNs);
   }
 
   private async onFetchRequestPaused(evt: CdpEvent): Promise<void> {
@@ -992,15 +1234,50 @@ export class SinkBridge {
           : undefined,
     };
 
-    const sessionRecord = this.sessionRegistry.getSession(evt.sessionId);
+    const sessionRecord =
+      evt.sessionId !== undefined
+        ? this.sessionRegistry.getSession(evt.sessionId)
+        : this.sessionRegistry.getSessionByFrameId(fetchParams.frameId);
+    const resolvedSessionId = evt.sessionId ?? sessionRecord?.sessionId;
     const frameOrigin =
       fetchParams.frameId !== undefined
-        ? sessionRecord?.frameOrigins.get(fetchParams.frameId)
+        ? this.sessionRegistry.getFrameOrigin(
+            fetchParams.frameId,
+            resolvedSessionId,
+          )
         : undefined;
     const sourceOrigin = frameOrigin ?? sessionRecord?.currentOrigin;
     const taintState =
-      sessionRecord?.taintFsm ?? this.sessionRegistry.getTaintFsm(evt.sessionId);
-    const sessionKey = sessionRecord?.targetId ?? evt.sessionId ?? ROOT_SESSION_KEY;
+      sessionRecord?.taintFsm ??
+      this.sessionRegistry.getTaintFsm(resolvedSessionId);
+    const sessionKey =
+      sessionRecord?.targetId ?? resolvedSessionId ?? ROOT_SESSION_KEY;
+
+    // Zero-trust READ_ONLY_EXECUTION_LOCK enforcement before networkSink
+    const lockCheck = this.webMcpBridge.checkReadOnlyLockForRequest(
+      sessionRecord?.targetId,
+      resolvedSessionId,
+      {
+        httpMethod: fetchParams.request.method,
+        targetUrl: fetchParams.request.url,
+        targetOrigin: tryNormalizeOrigin(fetchParams.request.url) ?? undefined,
+        sourceOrigin,
+        resourceType: fetchParams.resourceType,
+        cdpMethod: 'Fetch.requestPaused',
+      },
+    );
+    if (lockCheck.violated) {
+      this.recordLatencyNs(process.hrtime.bigint() - startNs);
+      await this.sendControlCommand(
+        'Fetch.failRequest',
+        {
+          requestId: fetchParams.requestId,
+          errorReason: 'BlockedByClient',
+        },
+        evt.sessionId,
+      );
+      return;
+    }
 
     const directive = this.networkSink.evaluateFetchRequestPaused({
       sessionKey,
@@ -1168,6 +1445,17 @@ export class SinkBridge {
       detail: parsedPayload,
     });
 
+    if (
+      this.webMcpBridge.handleShimWebMcpTelemetry(
+        evt.sessionId,
+        eventType,
+        origin,
+        parsedPayload,
+      )
+    ) {
+      return;
+    }
+
     const logger = this.getAuditLogger();
     const taintFsm = this.sessionRegistry.getTaintFsm(evt.sessionId);
     if (logger !== null) {
@@ -1198,6 +1486,17 @@ export class SinkBridge {
     const sourceOrigin = session?.currentOrigin;
     const taintFsm =
       session?.taintFsm ?? this.sessionRegistry.getTaintFsm(evt.sessionId);
+
+    this.webMcpBridge.checkReadOnlyLockForRequest(
+      session?.targetId,
+      evt.sessionId,
+      {
+        targetUrl,
+        sourceOrigin,
+        isWebSocket: true,
+        cdpMethod: 'Network.webSocketCreated',
+      },
+    );
 
     const verdict = this.networkSink.evaluateWebSocketCreated({
       targetUrl,
@@ -1361,38 +1660,21 @@ export class SinkBridge {
         continue;
       }
       meta.lastSyncedTaint = mode;
+      const escalateExpr = `window.dispatchEvent(new Event(${JSON.stringify(meta.escalateEventName)}))`;
 
-      // 1. Escalate active document's one-way taint latch
+      // 1. Register additive new-document taint escalation latch without removing the active pre-doc shim
+      await this.sendControlCommand(
+        'Page.addScriptToEvaluateOnNewDocument',
+        { source: escalateExpr },
+        sid,
+      );
+
+      // 2. Escalate active document's one-way taint latch
       await this.sendControlCommand(
         'Runtime.evaluate',
-        {
-          expression: `window.dispatchEvent(new Event(${JSON.stringify(meta.escalateEventName)}))`,
-        },
+        { expression: escalateExpr },
         sid,
       );
-
-      // 2. Replace new-document script with initialTainted: true for future navigations
-      if (meta.scriptId !== undefined) {
-        await this.sendControlCommand(
-          'Page.removeScriptToEvaluateOnNewDocument',
-          { identifier: meta.scriptId },
-          sid,
-        );
-      }
-      const nextShim = buildPreDocShim({
-        bindingName: meta.bindingName,
-        allowedOrigins: this.allowedShimOrigins,
-        initialTainted: true,
-        escalateEventName: meta.escalateEventName,
-      });
-      const res = await this.sendControlCommand(
-        'Page.addScriptToEvaluateOnNewDocument',
-        { source: nextShim },
-        sid,
-      );
-      if ('result' in res && typeof res.result.identifier === 'string') {
-        meta.scriptId = res.result.identifier;
-      }
     }
   }
 }
