@@ -159,6 +159,7 @@ export interface PolicyRequest {
   readonly injectsNetworkCall?: boolean;
   readonly isBrowserMetaCommand?: boolean;
   readonly isChromiumEvent?: boolean;
+  readonly cdpParams?: Record<string, unknown>;
   readonly literalValues?: readonly string[];
   readonly payloadText?: string;
   readonly labels?: readonly SecurityLabel[];

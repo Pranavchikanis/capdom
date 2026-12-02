@@ -18,6 +18,7 @@ export const RESERVED_CDP_PREFIXES = ['Fetch.', 'Security.'] as const;
 
 export const RESERVED_CDP_METHODS = new Set<string>([
   'Target.setAutoAttach',
+  'Target.sendMessageToTarget',
   'Browser.setDownloadBehavior',
   'Browser.grantPermissions',
   'Page.setBypassCSP',
@@ -47,13 +48,22 @@ const CREDENTIAL_CDP_METHODS = new Set<string>([
 ]);
 
 /** Checks whether a CDP method belongs to the Reserved-Domain Command Gate. */
-export function isReservedCdpCommand(cdpMethod: string): boolean {
+export function isReservedCdpCommand(
+  cdpMethod: string,
+  params?: Record<string, unknown>,
+): boolean {
   for (const prefix of RESERVED_CDP_PREFIXES) {
     if (cdpMethod.startsWith(prefix)) {
       return true;
     }
   }
-  return RESERVED_CDP_METHODS.has(cdpMethod);
+  if (RESERVED_CDP_METHODS.has(cdpMethod)) {
+    return true;
+  }
+  if (cdpMethod === 'Target.attachToTarget' && params?.flatten !== true) {
+    return true;
+  }
+  return false;
 }
 
 function resolveTargetOrigin(request: PolicyRequest): {
@@ -409,7 +419,10 @@ export function evaluatePolicy(
   // =========================================================================
 
   // 1a. Reserved-Domain Command Gate (applies to agent-sent CDP commands)
-  if (request.isChromiumEvent !== true && isReservedCdpCommand(request.cdpMethod)) {
+  if (
+    request.isChromiumEvent !== true &&
+    isReservedCdpCommand(request.cdpMethod, request.cdpParams)
+  ) {
     return makeVerdict(
       'DENY',
       'TIER1_RESERVED_CDP_COMMAND',
@@ -686,6 +699,7 @@ export function evaluatePolicy(
       request.sinkType === 'DOM_READ' ||
       request.sinkType === 'AX_READ' ||
       request.sinkType === 'PASSIVE_RESOURCE' ||
+      request.domMutationClass === 'CLICK_READ_ONLY' ||
       request.cdpMethod === 'DOM.getDocument' ||
       request.cdpMethod === 'DOM.getOuterHTML' ||
       request.cdpMethod === 'Accessibility.getFullAXTree');

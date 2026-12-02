@@ -287,7 +287,10 @@ describe('Layer 3: CapDomMitmServer + Real Headless Chromium Integration', () =>
     }
 
     if (testHttpServer !== null) {
-      await new Promise<void>((resolve) => testHttpServer!.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        testHttpServer!.close(() => resolve());
+        testHttpServer!.closeAllConnections?.();
+      });
       testHttpServer = null;
     }
 

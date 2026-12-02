@@ -2,12 +2,9 @@ import http from 'node:http';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { HashChainedAuditLogger } from '../audit/logger.js';
 import { SecretCanaryScanner } from '../lattice/canary.js';
-import { evaluatePolicy } from '../lattice/precedence.js';
-import { tryNormalizeOrigin } from '../lattice/provenance.js';
-import type {
-  PolicyRequest,
-  TaskCapabilityToken,
-} from '../lattice/types.js';
+import type { TaskCapabilityToken } from '../lattice/types.js';
+import { REDACTED_SECRET_PLACEHOLDER } from '../sinks/dom-sink.js';
+import { ApprovalGate, type ApprovalHandler } from './approval-gate.js';
 import {
   buildCdpErrorResponse,
   isCdpEvent,
@@ -20,44 +17,9 @@ import {
   type CdpResponse,
 } from './cdp-types.js';
 import { ROOT_SESSION_KEY, SessionRegistry } from './session-state.js';
+import { INTERNAL_CDP_ID_BASE, SinkBridge } from './sink-bridge.js';
 
-export const INTERNAL_CDP_ID_BASE = 1_000_000_000;
-
-const SAFE_BROWSER_META_METHODS = new Set<string>([
-  'Browser.getVersion',
-  'Browser.getWindowBounds',
-  'Browser.getWindowForTarget',
-  'Target.getTargets',
-  'Target.getTargetInfo',
-  'Target.attachToTarget',
-  'Target.detachFromTarget',
-  'Target.closeTarget',
-  'Target.setDiscoverTargets',
-  'Target.activateTarget',
-  'Page.enable',
-  'Page.disable',
-  'Page.getFrameTree',
-  'Page.getLayoutMetrics',
-  'Page.close',
-  'Page.bringToFront',
-  'DOM.enable',
-  'DOM.disable',
-  'Network.enable',
-  'Network.disable',
-  'Runtime.enable',
-  'Runtime.disable',
-  'Accessibility.enable',
-  'Accessibility.disable',
-  'WebMCP.enable',
-]);
-
-const TAINTING_READ_METHODS = new Set<string>([
-  'DOM.getDocument',
-  'DOM.getOuterHTML',
-  'Accessibility.getFullAXTree',
-  'Runtime.evaluate',
-  'Runtime.callFunctionOn',
-]);
+export { INTERNAL_CDP_ID_BASE };
 
 export interface CapDomMitmServerOptions {
   readonly upstreamHttpUrl: string;
@@ -66,6 +28,10 @@ export interface CapDomMitmServerOptions {
   readonly token: TaskCapabilityToken;
   readonly auditLogPath: string;
   readonly canaryScanner?: SecretCanaryScanner;
+  readonly approvalGate?: ApprovalGate;
+  readonly approvalHandler?: ApprovalHandler;
+  readonly approvalTimeoutMs?: number;
+  readonly interactiveApproval?: boolean;
 }
 
 export interface LatencyStats {
@@ -75,25 +41,29 @@ export interface LatencyStats {
   readonly p99: number;
 }
 
-interface PendingInternalCommand {
-  readonly method: string;
-  readonly sessionId?: string;
-}
-
 interface PendingNavigation {
   readonly sessionId?: string;
   readonly url: string;
 }
 
+interface PendingInspectedResponse {
+  readonly method: string;
+  readonly sourceOrigin: string;
+  readonly isCredentialReadRequest: boolean;
+  readonly sessionId?: string;
+  readonly targetId?: string;
+}
+
 interface ConnectionContext {
   readonly clientWs: WebSocket;
   readonly upstreamWs: WebSocket;
+  readonly boundTargetId?: string;
   readonly pendingClientFrames: string[];
   upstreamOpen: boolean;
-  nextInternalId: number;
   nextSurrogateId: number;
-  readonly pendingInternalCommands: Map<number, PendingInternalCommand>;
+  clientChain: Promise<void>;
   readonly pendingNavigations: Map<number, PendingNavigation>;
+  readonly pendingInspectedResponses: Map<number, PendingInspectedResponse>;
   readonly remappedClientIds: Map<number, number>;
   readonly inFlightSurrogateIds: Set<number>;
   readonly pendingAgentAttachTargets: Map<string, number>;
@@ -113,32 +83,6 @@ function rawDataToUtf8(data: RawData): string {
   return data.toString('utf8');
 }
 
-function extractStringArray(val: unknown): readonly string[] | undefined {
-  if (!Array.isArray(val)) {
-    return undefined;
-  }
-  const out: string[] = [];
-  for (const item of val) {
-    if (typeof item === 'string') {
-      out.push(item);
-    }
-  }
-  return out;
-}
-
-function serializeParamsForCanaryScan(
-  params: Record<string, unknown> | undefined,
-): string | undefined {
-  if (params === undefined) {
-    return undefined;
-  }
-  try {
-    return JSON.stringify(params);
-  } catch {
-    return undefined;
-  }
-}
-
 function computePercentileMs(sortedNs: readonly number[], p: number): number {
   if (sortedNs.length === 0) {
     return 0;
@@ -151,12 +95,27 @@ function computePercentileMs(sortedNs: readonly number[], p: number): number {
   return valNs / 1_000_000;
 }
 
+export function computeLatencyStatsFromSamples(
+  samplesNs: readonly number[],
+): LatencyStats {
+  if (samplesNs.length === 0) {
+    return { count: 0, p50: 0, p95: 0, p99: 0 };
+  }
+  const sorted = [...samplesNs].sort((a, b) => a - b);
+  return {
+    count: sorted.length,
+    p50: computePercentileMs(sorted, 50),
+    p95: computePercentileMs(sorted, 95),
+    p99: computePercentileMs(sorted, 99),
+  };
+}
+
 /**
  * CapDOM Layer 3 CDP WebSocket MITM Proxy:
+ * - Establishes an always-on browser-level control socket (`/devtools/browser/<id>`) at `start()`.
+ * - Enforces global `Target.setAutoAttach`, `Browser.setDownloadBehavior(deny)`, `Browser.resetPermissions`.
  * - Proxies HTTP discovery endpoints (`/json/version`, `/json/list`, `/json`) with rewritten WS URLs.
- * - Mediates bidirectional CDP JSON-RPC over WebSocket with strict ID partitioning (`>= 1_000_000_000`).
- * - Auto-attaches to all targets (`Target.setAutoAttach`) and unpauses them internally.
- * - Enforces Reserved-Domain Command Gate and 5-tier policy evaluation with hash-chained audit logging.
+ * - Delegates network, DOM, credential, file-upload, and step-up approval mediation to `SinkBridge`.
  */
 export class CapDomMitmServer {
   private readonly upstreamHttpUrl: URL;
@@ -165,7 +124,9 @@ export class CapDomMitmServer {
   private readonly token: TaskCapabilityToken;
   private readonly auditLogPath: string;
   private readonly canaryScanner: SecretCanaryScanner;
+  private readonly approvalGate: ApprovalGate;
   private readonly sessionRegistry = new SessionRegistry();
+  private readonly sinkBridge: SinkBridge;
   private readonly connections = new Set<ConnectionContext>();
   private readonly latencySamplesNs: number[] = [];
 
@@ -181,6 +142,22 @@ export class CapDomMitmServer {
     this.token = options.token;
     this.auditLogPath = options.auditLogPath;
     this.canaryScanner = options.canaryScanner ?? new SecretCanaryScanner();
+    this.approvalGate =
+      options.approvalGate ??
+      new ApprovalGate({
+        handler: options.approvalHandler,
+        timeoutMs: options.approvalTimeoutMs,
+        allowInteractivePrompt: options.interactiveApproval ?? false,
+      });
+
+    this.sinkBridge = new SinkBridge({
+      token: this.token,
+      canaryScanner: this.canaryScanner,
+      sessionRegistry: this.sessionRegistry,
+      approvalGate: this.approvalGate,
+      getAuditLogger: () => this.auditLogger,
+      recordLatencyNs: (ns) => this.recordLatencyNs(ns),
+    });
   }
 
   get port(): number {
@@ -199,17 +176,16 @@ export class CapDomMitmServer {
     return this.sessionRegistry;
   }
 
+  getSinkBridge(): SinkBridge {
+    return this.sinkBridge;
+  }
+
   getLatencyStats(): LatencyStats {
-    if (this.latencySamplesNs.length === 0) {
-      return { count: 0, p50: 0, p95: 0, p99: 0 };
-    }
-    const sorted = [...this.latencySamplesNs].sort((a, b) => a - b);
-    return {
-      count: sorted.length,
-      p50: computePercentileMs(sorted, 50),
-      p95: computePercentileMs(sorted, 95),
-      p99: computePercentileMs(sorted, 99),
-    };
+    return computeLatencyStatsFromSamples(this.latencySamplesNs);
+  }
+
+  getLatencySamplesNs(): readonly number[] {
+    return [...this.latencySamplesNs];
   }
 
   async flushAuditLog(): Promise<void> {
@@ -224,6 +200,25 @@ export class CapDomMitmServer {
     }
 
     this.auditLogger = new HashChainedAuditLogger(this.auditLogPath);
+
+    // Connect the always-on browser-level CDP control socket before accepting agent clients.
+    const versionUrl = new URL('/json/version', this.upstreamHttpUrl);
+    const versionBody = await this.fetchUpstreamHttpText(versionUrl);
+    const parsedVersion: unknown = JSON.parse(versionBody);
+    const browserWsUrl =
+      isRecord(parsedVersion) &&
+      typeof parsedVersion.webSocketDebuggerUrl === 'string'
+        ? parsedVersion.webSocketDebuggerUrl
+        : null;
+
+    if (browserWsUrl === null || browserWsUrl.length === 0) {
+      throw new Error(
+        `Upstream ${versionUrl.toString()} missing webSocketDebuggerUrl`,
+      );
+    }
+
+    await this.sinkBridge.connectControlSocket(browserWsUrl);
+
     const wss = new WebSocketServer({ noServer: true });
     this.wss = wss;
 
@@ -253,18 +248,29 @@ export class CapDomMitmServer {
 
   async stop(): Promise<void> {
     for (const conn of this.connections) {
-      if (conn.clientWs.readyState === WebSocket.OPEN || conn.clientWs.readyState === WebSocket.CONNECTING) {
+      if (
+        conn.clientWs.readyState === WebSocket.OPEN ||
+        conn.clientWs.readyState === WebSocket.CONNECTING
+      ) {
         conn.clientWs.terminate();
       }
-      if (conn.upstreamWs.readyState === WebSocket.OPEN || conn.upstreamWs.readyState === WebSocket.CONNECTING) {
+      if (
+        conn.upstreamWs.readyState === WebSocket.OPEN ||
+        conn.upstreamWs.readyState === WebSocket.CONNECTING
+      ) {
         conn.upstreamWs.terminate();
       }
     }
     this.connections.clear();
 
+    await this.sinkBridge.close();
+
     if (this.wss !== null) {
       const wss = this.wss;
       this.wss = null;
+      for (const client of wss.clients) {
+        client.terminate();
+      }
       await new Promise<void>((resolve) => {
         wss.close(() => resolve());
       });
@@ -275,6 +281,9 @@ export class CapDomMitmServer {
       this.httpServer = null;
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
       });
     }
 
@@ -324,7 +333,7 @@ export class CapDomMitmServer {
 
   private fetchUpstreamHttpText(targetUrl: URL): Promise<string> {
     return new Promise<string>((resolve, reject) => {
-      const req = http.get(targetUrl, (upstreamRes) => {
+      const req = http.get(targetUrl, { agent: false }, (upstreamRes) => {
         const chunks: Buffer[] = [];
         upstreamRes.on('data', (chunk: Buffer) => chunks.push(chunk));
         upstreamRes.on('end', () => {
@@ -397,10 +406,11 @@ export class CapDomMitmServer {
   ): void {
     const wsPath = req.url ?? '/';
     const targetMatch = /^\/devtools\/page\/([^/?]+)/.exec(wsPath);
-    if (targetMatch?.[1] !== undefined) {
+    const boundTargetId = targetMatch?.[1];
+    if (boundTargetId !== undefined) {
       this.sessionRegistry.registerSession({
         sessionId: ROOT_SESSION_KEY,
-        targetId: targetMatch[1],
+        targetId: boundTargetId,
         targetType: 'page',
         isInternal: false,
       });
@@ -416,12 +426,13 @@ export class CapDomMitmServer {
     const conn: ConnectionContext = {
       clientWs,
       upstreamWs,
+      boundTargetId,
       pendingClientFrames: [],
       upstreamOpen: false,
-      nextInternalId: INTERNAL_CDP_ID_BASE,
       nextSurrogateId: 500_000_000,
-      pendingInternalCommands: new Map<number, PendingInternalCommand>(),
+      clientChain: Promise.resolve(),
       pendingNavigations: new Map<number, PendingNavigation>(),
+      pendingInspectedResponses: new Map<number, PendingInspectedResponse>(),
       remappedClientIds: new Map<number, number>(),
       inFlightSurrogateIds: new Set<number>(),
       pendingAgentAttachTargets: new Map<string, number>(),
@@ -432,17 +443,10 @@ export class CapDomMitmServer {
 
     upstreamWs.on('open', () => {
       conn.upstreamOpen = true;
-      // Enable auto-attach with waitForDebuggerOnStart using CapDOM internal ID space.
-      this.sendInternalCommand(conn, undefined, 'Target.setAutoAttach', {
-        autoAttach: true,
-        waitForDebuggerOnStart: true,
-        flatten: true,
-      });
-
       while (conn.pendingClientFrames.length > 0) {
         const frame = conn.pendingClientFrames.shift();
         if (frame !== undefined) {
-          this.handleClientFrame(conn, frame);
+          this.enqueueClientFrame(conn, frame);
         }
       }
     });
@@ -453,7 +457,7 @@ export class CapDomMitmServer {
         conn.pendingClientFrames.push(text);
         return;
       }
-      this.handleClientFrame(conn, text);
+      this.enqueueClientFrame(conn, text);
     });
 
     upstreamWs.on('message', (data) => {
@@ -477,29 +481,16 @@ export class CapDomMitmServer {
     upstreamWs.on('error', cleanup);
   }
 
-  private sendInternalCommand(
-    conn: ConnectionContext,
-    sessionId: string | undefined,
-    method: string,
-    params?: Record<string, unknown>,
-  ): number {
-    const id = conn.nextInternalId++;
-    conn.pendingInternalCommands.set(id, { method, sessionId });
-
-    const payload: Record<string, unknown> = { id, method };
-    if (sessionId !== undefined) {
-      payload.sessionId = sessionId;
-    }
-    if (params !== undefined) {
-      payload.params = params;
-    }
-    if (conn.upstreamWs.readyState === WebSocket.OPEN) {
-      conn.upstreamWs.send(JSON.stringify(payload));
-    }
-    return id;
+  private enqueueClientFrame(conn: ConnectionContext, rawText: string): void {
+    conn.clientChain = conn.clientChain.then(() =>
+      this.handleClientFrame(conn, rawText),
+    );
   }
 
-  private handleClientFrame(conn: ConnectionContext, rawText: string): void {
+  private async handleClientFrame(
+    conn: ConnectionContext,
+    rawText: string,
+  ): Promise<void> {
     const startNs = process.hrtime.bigint();
     const parsed = parseCdpMessage(rawText);
 
@@ -508,31 +499,39 @@ export class CapDomMitmServer {
       return;
     }
 
-    const taintFsm = this.sessionRegistry.getTaintFsm(parsed.sessionId);
-    const policyRequest = this.buildPolicyRequest(parsed);
-    const verdict = evaluatePolicy(
-      policyRequest,
-      this.token,
-      taintFsm,
-      this.canaryScanner,
+    const sessionTargetId =
+      parsed.sessionId === undefined
+        ? conn.boundTargetId
+        : this.sessionRegistry.getSession(parsed.sessionId)?.targetId;
+
+    const explicitAttachTargetId =
+      parsed.method === 'Target.attachToTarget' &&
+      typeof parsed.params?.targetId === 'string'
+        ? parsed.params.targetId
+        : undefined;
+
+    const resolvedTargetId = explicitAttachTargetId ?? sessionTargetId;
+    const resolvedOrigin =
+      parsed.sessionId === undefined && conn.boundTargetId !== undefined
+        ? this.sessionRegistry.getTargetOrigin(conn.boundTargetId)
+        : undefined;
+    const resolvedUrl =
+      parsed.sessionId === undefined && conn.boundTargetId !== undefined
+        ? this.sessionRegistry.getTargetUrl(conn.boundTargetId)
+        : undefined;
+
+    const mediation = await this.sinkBridge.mediateClientCommand(
+      parsed,
+      resolvedTargetId,
+      resolvedOrigin,
+      resolvedUrl,
     );
 
-    if (this.auditLogger !== null) {
-      this.auditLogger.log(verdict, parsed.params, this.canaryScanner);
-    }
-
-    if (
-      verdict.action === 'DENY' ||
-      verdict.action === 'REQUIRE_EXPLICIT_USER_APPROVAL'
-    ) {
-      const errorMsg =
-        verdict.ruleId === 'TIER1_RESERVED_CDP_COMMAND'
-          ? `CAPDOM_POLICY_DENIED: ${parsed.method}`
-          : `CAPDOM_POLICY_DENIED: ${parsed.method} (${verdict.reason})`;
+    if (mediation.decision === 'DENY') {
       const errResp = buildCdpErrorResponse(
         parsed.id,
         -32000,
-        errorMsg,
+        mediation.errorMessage ?? `CAPDOM_POLICY_DENIED: ${parsed.method}`,
         parsed.sessionId,
       );
       if (conn.clientWs.readyState === WebSocket.OPEN) {
@@ -542,17 +541,25 @@ export class CapDomMitmServer {
       return;
     }
 
-    // Track passive/DOM/AX/eval reads on untrusted origins for monotonic session tainting.
-    if (TAINTING_READ_METHODS.has(parsed.method)) {
-      const currentOrigin = this.sessionRegistry.getCurrentOrigin(
-        parsed.sessionId,
-      );
-      if (currentOrigin !== undefined && currentOrigin !== 'null') {
-        const grant = this.token.originGrants.get(currentOrigin);
-        if (grant === undefined || grant.trustTier !== 'TRUSTED_ORIGIN') {
-          taintFsm.recordUntrustedRead(currentOrigin);
-        }
+    if (mediation.decision === 'SYNTHESIZE_REDACTED') {
+      const synthetic: Record<string, unknown> = {
+        id: parsed.id,
+        result: {
+          result: {
+            type: 'string',
+            value: REDACTED_SECRET_PLACEHOLDER,
+            description: REDACTED_SECRET_PLACEHOLDER,
+          },
+        },
+      };
+      if (parsed.sessionId !== undefined) {
+        synthetic.sessionId = parsed.sessionId;
       }
+      if (conn.clientWs.readyState === WebSocket.OPEN) {
+        conn.clientWs.send(JSON.stringify(synthetic));
+      }
+      this.recordLatencyNs(process.hrtime.bigint() - startNs);
+      return;
     }
 
     if (
@@ -571,6 +578,7 @@ export class CapDomMitmServer {
       parsed,
       rawText,
     );
+
     if (
       parsed.method === 'Page.navigate' &&
       typeof parsed.params?.url === 'string'
@@ -580,6 +588,21 @@ export class CapDomMitmServer {
         url: parsed.params.url,
       });
     }
+
+    if (mediation.inspectResponse) {
+      const originForFilter =
+        resolvedOrigin ??
+        this.sessionRegistry.getCurrentOrigin(parsed.sessionId) ??
+        'null';
+      conn.pendingInspectedResponses.set(upstreamId, {
+        method: parsed.method,
+        sourceOrigin: originForFilter,
+        isCredentialReadRequest: mediation.isCredentialReadRequest,
+        sessionId: parsed.sessionId,
+        targetId: resolvedTargetId,
+      });
+    }
+
     if (conn.upstreamWs.readyState === WebSocket.OPEN) {
       conn.upstreamWs.send(frameText);
     }
@@ -654,12 +677,6 @@ export class CapDomMitmServer {
     resp: CdpResponse,
     rawText: string,
   ): void {
-    // 1. Swallow CapDOM-initiated command responses (never leak to agent).
-    if (conn.pendingInternalCommands.delete(resp.id)) {
-      return;
-    }
-
-    // 2. Swallow responses targeting CapDOM-internal sessions.
     if (
       resp.sessionId !== undefined &&
       conn.internalSessionIds.has(resp.sessionId)
@@ -667,7 +684,6 @@ export class CapDomMitmServer {
       return;
     }
 
-    // Update origin tracking for completed Page.navigate commands.
     const pendingNav = conn.pendingNavigations.get(resp.id);
     if (pendingNav !== undefined) {
       conn.pendingNavigations.delete(resp.id);
@@ -676,29 +692,52 @@ export class CapDomMitmServer {
           typeof resp.result.frameId === 'string'
             ? resp.result.frameId
             : 'main';
-        this.sessionRegistry.updateFrameOrigin(
-          pendingNav.sessionId ?? resp.sessionId,
-          frameId,
-          pendingNav.url,
-          true,
-        );
+        if (pendingNav.sessionId === undefined && conn.boundTargetId !== undefined) {
+          this.sessionRegistry.updateTargetInfo(
+            conn.boundTargetId,
+            pendingNav.url,
+          );
+        } else {
+          this.sessionRegistry.updateFrameOrigin(
+            pendingNav.sessionId ?? resp.sessionId,
+            frameId,
+            pendingNav.url,
+            true,
+          );
+        }
       }
     }
 
-    // 3. Restore original client ID if it was remapped.
+    let outboundResp = resp;
+    let modified = false;
+
+    const inspected = conn.pendingInspectedResponses.get(resp.id);
+    if (inspected !== undefined) {
+      conn.pendingInspectedResponses.delete(resp.id);
+      const filtered = this.sinkBridge.filterInspectedResponse(
+        inspected.method,
+        outboundResp,
+        inspected.sourceOrigin,
+        inspected.isCredentialReadRequest,
+        inspected.sessionId,
+        inspected.targetId,
+      );
+      if (filtered !== outboundResp) {
+        outboundResp = filtered;
+        modified = true;
+      }
+    }
+
     const originalId = conn.remappedClientIds.get(resp.id);
     if (originalId !== undefined) {
       conn.remappedClientIds.delete(resp.id);
       conn.inFlightSurrogateIds.delete(resp.id);
-      const restored = { ...resp, id: originalId };
-      if (conn.clientWs.readyState === WebSocket.OPEN) {
-        conn.clientWs.send(JSON.stringify(restored));
-      }
-      return;
+      outboundResp = { ...outboundResp, id: originalId };
+      modified = true;
     }
 
     if (conn.clientWs.readyState === WebSocket.OPEN) {
-      conn.clientWs.send(rawText);
+      conn.clientWs.send(modified ? JSON.stringify(outboundResp) : rawText);
     }
   }
 
@@ -707,6 +746,21 @@ export class CapDomMitmServer {
     evt: CdpEvent,
     rawText: string,
   ): void {
+    // Never leak CapDOM-internal Fetch events or __capdom_ipc_* bindings to the agent.
+    if (
+      evt.method === 'Fetch.requestPaused' ||
+      evt.method === 'Fetch.authRequired'
+    ) {
+      return;
+    }
+    if (
+      evt.method === 'Runtime.bindingCalled' &&
+      typeof evt.params?.name === 'string' &&
+      evt.params.name.startsWith('__capdom_ipc_')
+    ) {
+      return;
+    }
+
     if (evt.method === 'Target.attachedToTarget') {
       const attachedSessionId =
         typeof evt.params?.sessionId === 'string'
@@ -723,13 +777,22 @@ export class CapDomMitmServer {
         typeof targetInfo?.type === 'string' ? targetInfo.type : 'page';
       const targetUrl =
         typeof targetInfo?.url === 'string' ? targetInfo.url : 'about:blank';
+      const openerTargetId =
+        typeof targetInfo?.openerId === 'string'
+          ? targetInfo.openerId
+          : undefined;
       const waitingForDebugger = evt.params?.waitingForDebugger === true;
+
+      if (waitingForDebugger) {
+        if (attachedSessionId !== undefined) {
+          conn.internalSessionIds.add(attachedSessionId);
+        }
+        return;
+      }
 
       if (attachedSessionId !== undefined) {
         const pendingCount = conn.pendingAgentAttachTargets.get(targetId) ?? 0;
-        const isAgentInitiated = !waitingForDebugger && pendingCount > 0;
-
-        if (isAgentInitiated) {
+        if (pendingCount > 0) {
           if (pendingCount <= 1) {
             conn.pendingAgentAttachTargets.delete(targetId);
           } else {
@@ -742,35 +805,9 @@ export class CapDomMitmServer {
             url: targetUrl,
             isInternal: false,
             parentSessionId: evt.sessionId,
+            openerTargetId,
           });
-          if (conn.clientWs.readyState === WebSocket.OPEN) {
-            conn.clientWs.send(rawText);
-          }
-          return;
         }
-
-        // CapDOM internal auto-attach session: register, track page navigations, unpause if needed, swallow event.
-        conn.internalSessionIds.add(attachedSessionId);
-        this.sessionRegistry.registerSession({
-          sessionId: attachedSessionId,
-          targetId,
-          targetType,
-          url: targetUrl,
-          isInternal: true,
-          parentSessionId: evt.sessionId,
-        });
-
-        if (targetType === 'page') {
-          this.sendInternalCommand(conn, attachedSessionId, 'Page.enable');
-        }
-        if (waitingForDebugger) {
-          this.sendInternalCommand(
-            conn,
-            attachedSessionId,
-            'Runtime.runIfWaitingForDebugger',
-          );
-        }
-        return;
       }
     }
 
@@ -787,19 +824,22 @@ export class CapDomMitmServer {
       }
     }
 
-    // Update frame/target origin tracking for BOTH internal and agent-visible sessions.
     if (evt.method === 'Page.frameNavigated' && isRecord(evt.params?.frame)) {
       const frame = evt.params.frame;
       const frameId = typeof frame.id === 'string' ? frame.id : 'main';
       const url = typeof frame.url === 'string' ? frame.url : '';
       const isTopFrame = frame.parentId === undefined;
       if (url.length > 0) {
-        this.sessionRegistry.updateFrameOrigin(
-          evt.sessionId,
-          frameId,
-          url,
-          isTopFrame,
-        );
+        if (evt.sessionId === undefined && conn.boundTargetId !== undefined && isTopFrame) {
+          this.sessionRegistry.updateTargetInfo(conn.boundTargetId, url);
+        } else {
+          this.sessionRegistry.updateFrameOrigin(
+            evt.sessionId,
+            frameId,
+            url,
+            isTopFrame,
+          );
+        }
       }
     } else if (
       evt.method === 'Page.navigatedWithinDocument' &&
@@ -807,30 +847,50 @@ export class CapDomMitmServer {
     ) {
       const frameId =
         typeof evt.params.frameId === 'string' ? evt.params.frameId : 'main';
-      this.sessionRegistry.updateFrameOrigin(
-        evt.sessionId,
-        frameId,
-        evt.params.url,
-        true,
-      );
+      if (evt.sessionId === undefined && conn.boundTargetId !== undefined) {
+        this.sessionRegistry.updateTargetInfo(conn.boundTargetId, evt.params.url);
+      } else {
+        this.sessionRegistry.updateFrameOrigin(
+          evt.sessionId,
+          frameId,
+          evt.params.url,
+          true,
+        );
+      }
     } else if (
       evt.method === 'Target.targetInfoChanged' &&
       isRecord(evt.params?.targetInfo)
     ) {
       const info = evt.params.targetInfo;
-      if (
-        typeof info.targetId === 'string' &&
-        typeof info.url === 'string'
-      ) {
+      if (typeof info.targetId === 'string' && typeof info.url === 'string') {
         this.sessionRegistry.updateTargetInfo(
           info.targetId,
           info.url,
           typeof info.type === 'string' ? info.type : undefined,
         );
       }
+    } else if (evt.method === 'Page.fileChooserOpened') {
+      const origin =
+        evt.sessionId === undefined && conn.boundTargetId !== undefined
+          ? this.sessionRegistry.getTargetOrigin(conn.boundTargetId)
+          : this.sessionRegistry.getCurrentOrigin(evt.sessionId);
+      const taintState =
+        (evt.sessionId === undefined && conn.boundTargetId !== undefined
+          ? this.sessionRegistry.getTargetTaintFsm(conn.boundTargetId)
+          : undefined) ?? this.sessionRegistry.getTaintFsm(evt.sessionId);
+      const verdict = this.sinkBridge.domSink.evaluateFileChooserOpened({
+        currentOrigin: origin,
+        token: this.token,
+        taintState,
+      });
+      if (this.auditLogger !== null) {
+        this.auditLogger.log(verdict, evt.params, this.canaryScanner);
+      }
+      if (verdict.action === 'DENY') {
+        return;
+      }
     }
 
-    // Swallow all events emitted on CapDOM-internal auto-attach sessions.
     if (
       evt.sessionId !== undefined &&
       conn.internalSessionIds.has(evt.sessionId)
@@ -841,111 +901,6 @@ export class CapDomMitmServer {
     if (conn.clientWs.readyState === WebSocket.OPEN) {
       conn.clientWs.send(rawText);
     }
-  }
-
-  private buildPolicyRequest(req: CdpRequest): PolicyRequest {
-    const currentOrigin = this.sessionRegistry.getCurrentOrigin(req.sessionId);
-    const payloadText = serializeParamsForCanaryScan(req.params);
-
-    if (
-      req.method === 'Page.navigate' ||
-      req.method === 'Target.createTarget'
-    ) {
-      const rawUrl =
-        typeof req.params?.url === 'string' ? req.params.url : 'about:blank';
-      return {
-        cdpMethod: req.method,
-        sinkType: 'NAVIGATION',
-        targetUrl: rawUrl,
-        sourceOrigin: currentOrigin,
-        httpMethod: 'GET',
-        domMutationClass: 'NAVIGATE',
-        payloadText,
-      };
-    }
-
-    if (
-      req.method === 'Network.getCookies' ||
-      req.method === 'Network.getAllCookies' ||
-      req.method === 'Storage.getCookies'
-    ) {
-      const urls = extractStringArray(req.params?.urls);
-      const firstUrl = urls?.[0];
-      return {
-        cdpMethod: req.method,
-        sinkType: 'CREDENTIAL_READ',
-        domMutationClass: 'CREDENTIAL_READ',
-        targetUrl: firstUrl,
-        targetOrigin:
-          firstUrl !== undefined
-            ? (tryNormalizeOrigin(firstUrl) ?? currentOrigin)
-            : currentOrigin,
-        sourceOrigin: currentOrigin,
-        isSensitiveOrigin: true,
-        payloadText,
-      };
-    }
-
-    if (req.method === 'DOM.setFileInputFiles') {
-      const files = extractStringArray(req.params?.files);
-      return {
-        cdpMethod: req.method,
-        sinkType: 'FILE_UPLOAD',
-        domMutationClass: 'FILE_UPLOAD',
-        targetOrigin: currentOrigin,
-        sourceOrigin: currentOrigin,
-        literalValues: files,
-        payloadText,
-      };
-    }
-
-    if (
-      req.method === 'DOM.getDocument' ||
-      req.method === 'DOM.getOuterHTML' ||
-      req.method === 'Accessibility.getFullAXTree'
-    ) {
-      return {
-        cdpMethod: req.method,
-        sinkType: req.method.startsWith('Accessibility') ? 'AX_READ' : 'DOM_READ',
-        targetOrigin: currentOrigin,
-        sourceOrigin: currentOrigin,
-        httpMethod: 'GET',
-        payloadText,
-      };
-    }
-
-    if (
-      req.method === 'Runtime.evaluate' ||
-      req.method === 'Runtime.callFunctionOn'
-    ) {
-      return {
-        cdpMethod: req.method,
-        sinkType: 'SCRIPT_EVAL',
-        domMutationClass: 'SCRIPT_EVAL',
-        targetOrigin: currentOrigin,
-        sourceOrigin: currentOrigin,
-        payloadText,
-      };
-    }
-
-    if (SAFE_BROWSER_META_METHODS.has(req.method)) {
-      return {
-        cdpMethod: req.method,
-        sinkType: 'CDP_META',
-        targetOrigin: currentOrigin,
-        sourceOrigin: currentOrigin,
-        isBrowserMetaCommand: true,
-        payloadText,
-      };
-    }
-
-    return {
-      cdpMethod: req.method,
-      sinkType: 'CDP_CONTROL',
-      targetOrigin: currentOrigin,
-      sourceOrigin: currentOrigin,
-      payloadText,
-    };
   }
 
   private recordLatencyNs(elapsedNs: bigint): void {

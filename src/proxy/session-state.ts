@@ -24,52 +24,83 @@ export interface RegisterSessionOptions {
   readonly url?: string;
   readonly isInternal?: boolean;
   readonly parentSessionId?: string;
+  readonly openerTargetId?: string;
+}
+
+interface TargetMeta {
+  targetType: string;
+  url: string;
+  currentOrigin: string;
 }
 
 /**
  * Tracks active CDP `sessionId`s, attached `targetId`s, current frame origins,
- * and monotonic per-session `SessionTaintFSM` instances.
+ * and monotonic per-target / per-session `SessionTaintFSM` instances.
  */
 export class SessionRegistry {
   private readonly sessionsById = new Map<string, SessionRecord>();
   private readonly sessionsByTargetId = new Map<string, Set<string>>();
+  private readonly targetTaintFsms = new Map<string, SessionTaintFSM>();
+  private readonly targetFrameOrigins = new Map<string, Map<string, string>>();
+  private readonly targetMeta = new Map<string, TargetMeta>();
 
   registerSession(options: RegisterSessionOptions): SessionRecord {
     const existing = this.sessionsById.get(options.sessionId);
-    const url = options.url ?? existing?.url ?? 'about:blank';
+    const knownMeta =
+      options.targetId !== 'browser'
+        ? this.targetMeta.get(options.targetId)
+        : undefined;
+    const url = options.url ?? existing?.url ?? knownMeta?.url ?? 'about:blank';
     const normalizedOrigin = normalizeUrlToOrigin(url);
+    const targetType =
+      options.targetType ?? existing?.targetType ?? knownMeta?.targetType ?? 'page';
+
+    if (options.targetId !== 'browser' && options.targetId !== 'unknown') {
+      const existingMeta = this.targetMeta.get(options.targetId);
+      if (existingMeta === undefined) {
+        this.targetMeta.set(options.targetId, {
+          targetType,
+          url,
+          currentOrigin: normalizedOrigin,
+        });
+      } else if (url !== 'about:blank' && existingMeta.url === 'about:blank') {
+        existingMeta.url = url;
+        existingMeta.currentOrigin = normalizedOrigin;
+        existingMeta.targetType = targetType;
+      }
+    }
+
+    const taintFsm = this.getOrCreateTargetTaintFsm(
+      options.targetId,
+      options.parentSessionId,
+      options.openerTargetId,
+      existing?.taintFsm,
+    );
+    const frameOrigins = this.getOrCreateTargetFrameOrigins(
+      options.targetId,
+      existing?.frameOrigins,
+    );
 
     if (existing !== undefined) {
       existing.targetId = options.targetId;
-      if (options.targetType !== undefined) {
-        existing.targetType = options.targetType;
-      }
-      existing.url = url;
-      existing.currentOrigin = normalizedOrigin;
+      existing.targetType = targetType;
+      existing.url = this.targetMeta.get(options.targetId)?.url ?? url;
+      existing.currentOrigin =
+        this.targetMeta.get(options.targetId)?.currentOrigin ?? normalizedOrigin;
       this.indexTarget(options.targetId, options.sessionId);
       return existing;
     }
 
-    const taintFsm = new SessionTaintFSM();
-    if (options.parentSessionId !== undefined) {
-      const parent = this.sessionsById.get(options.parentSessionId);
-      if (parent !== undefined && parent.taintFsm.mode !== 'CLEAN') {
-        taintFsm.escalateWithProvenance(
-          parent.taintFsm.provenance,
-          parent.currentOrigin,
-        );
-      }
-    }
-
+    const meta = this.targetMeta.get(options.targetId);
     const record: SessionRecord = {
       sessionId: options.sessionId,
       targetId: options.targetId,
-      targetType: options.targetType ?? 'page',
-      url,
-      currentOrigin: normalizedOrigin,
+      targetType: meta?.targetType ?? targetType,
+      url: meta?.url ?? url,
+      currentOrigin: meta?.currentOrigin ?? normalizedOrigin,
       isInternal: options.isInternal ?? false,
       taintFsm,
-      frameOrigins: new Map<string, string>(),
+      frameOrigins,
       createdAtMs: Date.now(),
     };
 
@@ -110,6 +141,21 @@ export class SessionRegistry {
 
   updateTargetInfo(targetId: string, url: string, targetType?: string): void {
     const normalized = normalizeUrlToOrigin(url);
+    const meta = this.targetMeta.get(targetId);
+    if (meta !== undefined) {
+      meta.url = url;
+      meta.currentOrigin = normalized;
+      if (targetType !== undefined) {
+        meta.targetType = targetType;
+      }
+    } else if (targetId !== 'browser' && targetId !== 'unknown') {
+      this.targetMeta.set(targetId, {
+        targetType: targetType ?? 'page',
+        url,
+        currentOrigin: normalized,
+      });
+    }
+
     const sessionIds = this.sessionsByTargetId.get(targetId);
     if (sessionIds === undefined) {
       return;
@@ -139,6 +185,9 @@ export class SessionRegistry {
     if (isTopFrame || record.frameOrigins.size === 1) {
       record.url = url;
       record.currentOrigin = origin;
+      if (record.targetId !== 'browser' && record.targetId !== 'unknown') {
+        this.updateTargetInfo(record.targetId, url, record.targetType);
+      }
     }
     return origin;
   }
@@ -176,8 +225,34 @@ export class SessionRegistry {
     return this.ensureRootSession().taintFsm;
   }
 
+  getTargetTaintFsm(targetId: string): SessionTaintFSM | undefined {
+    return this.targetTaintFsms.get(targetId);
+  }
+
   getCurrentOrigin(sessionId: string | undefined): string | undefined {
     return this.getSession(sessionId)?.currentOrigin;
+  }
+
+  getTargetOrigin(targetId: string): string | undefined {
+    return this.targetMeta.get(targetId)?.currentOrigin;
+  }
+
+  getTargetUrl(targetId: string): string | undefined {
+    return this.targetMeta.get(targetId)?.url;
+  }
+
+  /**
+   * Escalates root/browser taint whenever any target observes untrusted or sensitive data,
+   * preventing an agent from escaping taint by calling Target.createTarget at root level.
+   */
+  syncRootTaintFromTarget(targetId: string): void {
+    const targetFsm = this.targetTaintFsms.get(targetId);
+    if (targetFsm === undefined || targetFsm.mode === 'CLEAN') {
+      return;
+    }
+    const rootFsm = this.ensureRootSession().taintFsm;
+    const origin = this.targetMeta.get(targetId)?.currentOrigin ?? '';
+    rootFsm.escalateWithProvenance(targetFsm.provenance, origin);
   }
 
   isInternalSession(sessionId: string | undefined): boolean {
@@ -185,6 +260,73 @@ export class SessionRegistry {
       return false;
     }
     return this.sessionsById.get(sessionId)?.isInternal === true;
+  }
+
+  private getOrCreateTargetTaintFsm(
+    targetId: string,
+    parentSessionId?: string,
+    openerTargetId?: string,
+    fallback?: SessionTaintFSM,
+  ): SessionTaintFSM {
+    const useSharedTargetMap = targetId !== 'browser' && targetId !== 'unknown';
+    let fsm = useSharedTargetMap
+      ? this.targetTaintFsms.get(targetId)
+      : undefined;
+
+    if (fsm === undefined) {
+      fsm = fallback ?? new SessionTaintFSM();
+      if (useSharedTargetMap) {
+        this.targetTaintFsms.set(targetId, fsm);
+      }
+    }
+
+    if (parentSessionId !== undefined) {
+      const parent = this.sessionsById.get(parentSessionId);
+      if (parent !== undefined && parent.taintFsm.mode !== 'CLEAN') {
+        fsm.escalateWithProvenance(
+          parent.taintFsm.provenance,
+          parent.currentOrigin,
+        );
+      }
+    }
+
+    if (openerTargetId !== undefined) {
+      const openerFsm = this.targetTaintFsms.get(openerTargetId);
+      if (openerFsm !== undefined && openerFsm.mode !== 'CLEAN') {
+        const openerOrigin =
+          this.targetMeta.get(openerTargetId)?.currentOrigin ?? '';
+        fsm.escalateWithProvenance(openerFsm.provenance, openerOrigin);
+      }
+    }
+
+    const rootSession = this.sessionsById.get(ROOT_SESSION_KEY);
+    if (
+      rootSession !== undefined &&
+      rootSession.taintFsm !== fsm &&
+      rootSession.taintFsm.mode !== 'CLEAN'
+    ) {
+      fsm.escalateWithProvenance(
+        rootSession.taintFsm.provenance,
+        rootSession.currentOrigin,
+      );
+    }
+
+    return fsm;
+  }
+
+  private getOrCreateTargetFrameOrigins(
+    targetId: string,
+    fallback?: Map<string, string>,
+  ): Map<string, string> {
+    if (targetId === 'browser' || targetId === 'unknown') {
+      return fallback ?? new Map<string, string>();
+    }
+    let map = this.targetFrameOrigins.get(targetId);
+    if (map === undefined) {
+      map = fallback ?? new Map<string, string>();
+      this.targetFrameOrigins.set(targetId, map);
+    }
+    return map;
   }
 
   private indexTarget(targetId: string, sessionId: string): void {
