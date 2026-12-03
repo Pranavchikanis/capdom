@@ -17,7 +17,6 @@ import type {
 export const RESERVED_CDP_PREFIXES = ['Fetch.', 'Security.'] as const;
 
 export const RESERVED_CDP_METHODS = new Set<string>([
-  'Target.setAutoAttach',
   'Target.sendMessageToTarget',
   'Browser.setDownloadBehavior',
   'Browser.grantPermissions',
@@ -62,6 +61,14 @@ export function isReservedCdpCommand(
   }
   if (cdpMethod === 'Target.attachToTarget' && params?.flatten !== true) {
     return true;
+  }
+  if (cdpMethod === 'Target.setAutoAttach') {
+    return !(
+      params?.autoAttach === true &&
+      params?.waitForDebuggerOnStart === true &&
+      params?.flatten === true &&
+      params?.filter === undefined
+    );
   }
   return false;
 }
@@ -119,15 +126,34 @@ function normalizeOptionalOrigin(origin: string | undefined): string | undefined
   return tryNormalizeOrigin(origin) ?? origin;
 }
 
-function extractHostname(origin: string): string | null {
+function extractHostCandidates(
+  origin: string,
+): { hostname: string; host: string } | null {
   if (origin === 'null' || origin.startsWith('cdp://')) {
     return null;
   }
   try {
-    return new URL(origin).hostname.toLowerCase();
+    const u = new URL(origin);
+    return {
+      hostname: u.hostname.toLowerCase(),
+      host: u.host.toLowerCase(),
+    };
   } catch {
     return null;
   }
+}
+
+function matchesPassiveAssetHost(
+  grant: OriginCapabilityGrant | undefined,
+  candidates: { hostname: string; host: string } | null,
+): boolean {
+  if (grant === undefined || candidates === null) {
+    return false;
+  }
+  return (
+    grant.allowedPassiveAssetHosts.has(candidates.host) ||
+    grant.allowedPassiveAssetHosts.has(candidates.hostname)
+  );
 }
 
 function isMutatingRequest(request: PolicyRequest): boolean {
@@ -300,6 +326,9 @@ function scanRequestForCanaries(
   request: PolicyRequest,
   canaryScanner: SecretCanaryScanner,
 ): { matched: boolean; summary: string } {
+  if (canaryScanner.secretCount === 0) {
+    return { matched: false, summary: '' };
+  }
   const fields: string[] = [];
   if (request.targetUrl !== undefined && request.targetUrl.length > 0) {
     fields.push(request.targetUrl);
@@ -351,11 +380,15 @@ function buildVerdict(
   const elapsedNs = process.hrtime.bigint() - startNs;
   const evaluationLatencyUs = Number(elapsedNs) / 1000;
 
-  const provenanceSet = new Set<SecurityLabel>(taintState.provenance.labels);
-  if (request.labels !== undefined) {
+  let provenanceSnapshot: readonly SecurityLabel[];
+  if (request.labels === undefined || request.labels.length === 0) {
+    provenanceSnapshot = [...taintState.provenance.labels];
+  } else {
+    const provenanceSet = new Set<SecurityLabel>(taintState.provenance.labels);
     for (const label of request.labels) {
       provenanceSet.add(label);
     }
+    provenanceSnapshot = [...provenanceSet];
   }
 
   return {
@@ -368,7 +401,7 @@ function buildVerdict(
     targetOrigin,
     cdpMethod: request.cdpMethod,
     sessionTaintMode: taintState.mode,
-    provenanceSnapshot: [...provenanceSet],
+    provenanceSnapshot,
     attenuation,
     reason,
     evaluationLatencyUs,
@@ -393,7 +426,9 @@ export function evaluatePolicy(
   const nowMs = request.timestampMs ?? Date.now();
   const { origin: targetOrigin, invalidUrl } = resolveTargetOrigin(request);
   const sourceOrigin = normalizeOptionalOrigin(request.sourceOrigin);
-  const requestLabels = new Set<SecurityLabel>(request.labels ?? []);
+  const reqLabels = request.labels;
+  const hasRequestLabel = (label: SecurityLabel): boolean =>
+    reqLabels !== undefined && reqLabels.includes(label);
 
   const makeVerdict = (
     action: PolicyAction,
@@ -433,14 +468,14 @@ export function evaluatePolicy(
   // 1b. Cross-origin iframe WebMCP registration or execution
   const isWebMcpContext =
     request.webMcpToolName !== undefined ||
-    requestLabels.has('WEBMCP_PAGE_TOOL') ||
+    hasRequestLabel('WEBMCP_PAGE_TOOL') ||
     request.cdpMethod.startsWith('WebMCP.') ||
     request.sinkType === 'WEBMCP_REGISTER' ||
     request.sinkType === 'WEBMCP_INVOKE' ||
     request.sinkType === 'WEBMCP_MUTATE';
   const isCrossOriginIframe =
     request.isCrossOriginIframe === true ||
-    requestLabels.has('CROSS_ORIGIN_IFRAME');
+    hasRequestLabel('CROSS_ORIGIN_IFRAME');
   if (isCrossOriginIframe && isWebMcpContext) {
     return makeVerdict(
       'DENY',
@@ -456,7 +491,7 @@ export function evaluatePolicy(
     CREDENTIAL_CDP_METHODS.has(request.cdpMethod);
   const isSensitiveContext =
     request.isSensitiveOrigin === true ||
-    requestLabels.has('SENSITIVE_COOKIE_OR_SECRET') ||
+    hasRequestLabel('SENSITIVE_COOKIE_OR_SECRET') ||
     taintState.mode === 'TAINTED_SENSITIVE' ||
     taintState.provenance.hasConfidentialData ||
     taintState.provenance.labels.has('SENSITIVE_COOKIE_OR_SECRET');
@@ -532,8 +567,8 @@ export function evaluatePolicy(
 
   const isMutating = isMutatingRequest(request);
   const hasUntrustedLabel =
-    requestLabels.has('UNTRUSTED_DOM') ||
-    requestLabels.has('CROSS_ORIGIN_IFRAME');
+    hasRequestLabel('UNTRUSTED_DOM') ||
+    hasRequestLabel('CROSS_ORIGIN_IFRAME');
   const isSessionClean =
     taintState.mode === 'CLEAN' &&
     !hasUntrustedLabel &&
@@ -633,17 +668,15 @@ export function evaluatePolicy(
     // Passive static CDN/asset host declared on the source page grant
     if (request.isPassiveResource === true && sourceOrigin !== undefined) {
       const sourceGrant = token.originGrants.get(sourceOrigin);
-      const targetHost = extractHostname(targetOrigin);
+      const targetCandidates = extractHostCandidates(targetOrigin);
       if (
-        sourceGrant !== undefined &&
-        targetHost !== null &&
-        sourceGrant.allowedPassiveAssetHosts.has(targetHost) &&
+        matchesPassiveAssetHost(sourceGrant, targetCandidates) &&
         !isMutating
       ) {
         return makeVerdict(
           'ALLOW',
           'TIER3_CLEAN_PASSIVE_ASSET',
-          `Allowed clean passive asset load from declared CDN host ${targetHost}`,
+          `Allowed clean passive asset load from declared CDN host ${targetCandidates?.host ?? targetOrigin}`,
         );
       }
     }
@@ -683,21 +716,19 @@ export function evaluatePolicy(
     sourceOrigin !== undefined
       ? token.originGrants.get(sourceOrigin)
       : undefined;
-  const targetHost = extractHostname(targetOrigin);
+  const targetCandidates = extractHostCandidates(targetOrigin);
   if (
     !isMutating &&
     (request.isPassiveResource === true ||
       request.httpMethod === 'GET' ||
       request.httpMethod === 'HEAD' ||
       request.httpMethod === 'OPTIONS') &&
-    sourceGrant !== undefined &&
-    targetHost !== null &&
-    sourceGrant.allowedPassiveAssetHosts.has(targetHost)
+    matchesPassiveAssetHost(sourceGrant, targetCandidates)
   ) {
     return makeVerdict(
       'ATTENUATE',
       'TIER4_PASSIVE_ASSET_ATTENUATE',
-      `Attenuated passive resource load to ${targetHost} under ${taintState.mode}`,
+      `Attenuated passive resource load to ${targetCandidates?.host ?? targetOrigin} under ${taintState.mode}`,
       {
         stripQueryParams: ['*'],
         stripHeaders: ['Referer', 'Cookie'],
@@ -766,18 +797,28 @@ export function evaluatePolicy(
     );
   }
 
-  // 4f. Tainted mutating boundary -> REQUIRE_EXPLICIT_USER_APPROVAL
-  const isUnpinnedFormFillOnTrusted =
+  // 4e2. Non-sensitive form fill on TRUSTED_ORIGIN under taint -> ATTENUATE (not an irreversible mutation)
+  if (
     request.domMutationClass === 'FORM_FILL_NON_SENSITIVE' &&
-    grant?.trustTier === 'TRUSTED_ORIGIN' &&
     hasOriginGrant &&
-    !isCrossOrigin;
+    grant?.trustTier === 'TRUSTED_ORIGIN' &&
+    !isCrossOrigin
+  ) {
+    return makeVerdict(
+      'ATTENUATE',
+      'TIER4_TRUSTED_NON_SENSITIVE_FILL',
+      `Attenuated non-sensitive form fill on trusted origin ${targetOrigin} under ${taintState.mode}`,
+      { redactSecretPatterns: true },
+    );
+  }
+
+  // 4f. Tainted mutating boundary -> REQUIRE_EXPLICIT_USER_APPROVAL
   const isCrossOriginMutation =
     request.domMutationClass === 'FORM_SUBMIT_CROSS_ORIGIN' ||
     (isCrossOrigin && isMutating);
 
   if (
-    (isMutating || isUnpinnedFormFillOnTrusted) &&
+    isMutating &&
     !isCrossOriginMutation &&
     hasOriginGrant &&
     (grant?.trustTier === 'TRUSTED_ORIGIN' || webMcpScope !== undefined)

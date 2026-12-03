@@ -246,9 +246,33 @@ export class HashChainedAuditLogger {
   private readonly stream: fs.WriteStream;
   private nextSeq = 0;
   private prevEntryHash = GENESIS_AUDIT_HASH;
-  private pendingWritePromise: Promise<void> = Promise.resolve();
+  private pendingWriteCount = 0;
+  private flushWaiters: Array<{
+    resolve: () => void;
+    reject: (err: Error) => void;
+  }> = [];
   private streamError: Error | null = null;
   private closed = false;
+
+  private readonly onWriteDone = (err?: Error | null): void => {
+    if (err) {
+      this.streamError = err;
+    }
+    if (this.pendingWriteCount > 0) {
+      this.pendingWriteCount--;
+    }
+    if (this.pendingWriteCount === 0 && this.flushWaiters.length > 0) {
+      const waiters = this.flushWaiters.splice(0);
+      const streamErr = this.streamError;
+      for (const w of waiters) {
+        if (streamErr !== null) {
+          w.reject(streamErr);
+        } else {
+          w.resolve();
+        }
+      }
+    }
+  };
 
   constructor(filePath: string) {
     this.filePath = path.resolve(filePath);
@@ -326,22 +350,19 @@ export class HashChainedAuditLogger {
     this.prevEntryHash = entryHash;
 
     const line = `${JSON.stringify(entry)}\n`;
-    this.pendingWritePromise = new Promise<void>((resolve, reject) => {
-      this.stream.write(line, (err) => {
-        if (err) {
-          reject(err);
-        } else {
-          resolve();
-        }
-      });
-    });
+    this.pendingWriteCount++;
+    this.stream.write(line, this.onWriteDone);
 
     return entry;
   }
 
   /** Waits for all queued writes to be accepted and flushed by the underlying WriteStream. */
   async flush(): Promise<void> {
-    await this.pendingWritePromise;
+    if (this.pendingWriteCount > 0) {
+      await new Promise<void>((resolve, reject) => {
+        this.flushWaiters.push({ resolve, reject });
+      });
+    }
     if (this.streamError !== null) {
       throw this.streamError;
     }

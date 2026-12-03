@@ -51,20 +51,43 @@ const SAFE_BROWSER_META_METHODS = new Set<string>([
   'Target.closeTarget',
   'Target.setDiscoverTargets',
   'Target.activateTarget',
+  'Target.setAutoAttach',
+  'Target.createBrowserContext',
+  'Target.disposeBrowserContext',
   'Page.enable',
   'Page.disable',
   'Page.getFrameTree',
   'Page.getLayoutMetrics',
   'Page.close',
   'Page.bringToFront',
+  'Page.setLifecycleEventsEnabled',
+  'Page.setFontFamilies',
+  'Page.createIsolatedWorld',
+  'Page.removeScriptToEvaluateOnNewDocument',
   'DOM.enable',
   'DOM.disable',
   'Network.enable',
   'Network.disable',
+  'Network.clearBrowserCookies',
+  'Storage.clearCookies',
   'Runtime.enable',
   'Runtime.disable',
+  'Runtime.releaseObject',
+  'Runtime.releaseObjectGroup',
+  'Runtime.discardConsoleEntries',
+  'Runtime.runIfWaitingForDebugger',
   'Accessibility.enable',
   'Accessibility.disable',
+  'Log.enable',
+  'Log.disable',
+  'Inspector.enable',
+  'Inspector.disable',
+  'Emulation.setFocusEmulationEnabled',
+  'Emulation.setEmulatedMedia',
+  'Emulation.setDefaultBackgroundColorOverride',
+  'Emulation.setDeviceMetricsOverride',
+  'Emulation.clearDeviceMetricsOverride',
+  'Emulation.setTouchEmulationEnabled',
   'WebMCP.enable',
 ]);
 
@@ -75,6 +98,9 @@ const DOM_READ_LOCATOR_METHODS = new Set<string>([
   'DOM.getContentQuads',
   'DOM.getAttributes',
   'DOM.describeNode',
+  'DOM.resolveNode',
+  'DOM.requestNode',
+  'DOM.getFrameOwner',
   'DOM.focus',
   'DOM.scrollIntoViewIfNeeded',
 ]);
@@ -83,6 +109,7 @@ const INPUT_CLICK_METHODS = new Set<string>([
   'Input.dispatchMouseEvent',
   'Input.dispatchKeyEvent',
   'Input.insertText',
+  'Input.dispatchTouchEvent',
 ]);
 
 const CREDENTIAL_CDP_METHODS = new Set<string>([
@@ -167,6 +194,18 @@ function extractStringArray(val: unknown): readonly string[] | undefined {
     }
   }
   return out;
+}
+
+function parseObjectIdContextId(objectId: unknown): number | undefined {
+  if (typeof objectId !== 'string') {
+    return undefined;
+  }
+  const parts = objectId.split('.');
+  if (parts.length < 3) {
+    return undefined;
+  }
+  const ctx = Number(parts[1]);
+  return Number.isInteger(ctx) && ctx > 0 ? ctx : undefined;
 }
 
 function serializeParams(
@@ -341,109 +380,159 @@ export class SinkBridge {
     return undefined;
   }
 
-  /** Mediates an incoming agent CDP command, resolving ApprovalGate if required. */
-  async mediateClientCommand(
+  /**
+   * Mediates an incoming agent CDP command, returning synchronously on fast paths
+   * and resolving asynchronously only when instrumentation wait, ApprovalGate, or WebMCP execution is required.
+   */
+  mediateClientCommand(
     req: CdpRequest,
     resolvedTargetId?: string,
     resolvedOrigin?: string,
     resolvedUrl?: string,
-  ): Promise<ClientCommandMediation> {
+  ): ClientCommandMediation | Promise<ClientCommandMediation> {
     if (this.webMcpBridge.isHandledMethod(req.method)) {
-      const webMcpResult = await this.webMcpBridge.mediateClientCommand(
-        req,
-        resolvedTargetId,
-        resolvedOrigin,
-      );
-      if (webMcpResult.decision === 'DENY') {
-        return {
-          decision: 'DENY',
-          verdict: {
-            verdictId: randomUUID(),
-            timestampMs: Date.now(),
-            taskId: this.token.taskId,
-            action: 'DENY',
-            ruleId: 'WEBMCP_COMMAND_DENIED',
-            sinkType: 'WEBMCP_INVOKE',
-            targetOrigin: resolvedOrigin ?? 'cdp://browser',
-            cdpMethod: req.method,
-            sessionTaintMode: this.sessionRegistry.getTaintFsm(req.sessionId).mode,
-            provenanceSnapshot: [
-              ...this.sessionRegistry.getTaintFsm(req.sessionId).provenance
-                .labels,
-            ],
-            reason: webMcpResult.errorMessage,
-            evaluationLatencyUs: 0,
-          },
-          isCredentialReadRequest: false,
-          inspectResponse: false,
-          errorMessage: webMcpResult.errorMessage,
-          excludedWaitNs: webMcpResult.excludedWaitNs,
-        };
-      }
-      if (webMcpResult.decision === 'SYNTHESIZE_RESULT') {
-        return {
-          decision: 'SYNTHESIZE_RESULT',
-          verdict: {
-            verdictId: randomUUID(),
-            timestampMs: Date.now(),
-            taskId: this.token.taskId,
-            action: 'ALLOW',
-            ruleId: 'WEBMCP_VIRTUAL_SYNTHESIZED',
-            sinkType: 'WEBMCP_INVOKE',
-            targetOrigin: resolvedOrigin ?? 'cdp://browser',
-            cdpMethod: req.method,
-            sessionTaintMode: this.sessionRegistry.getTaintFsm(req.sessionId).mode,
-            provenanceSnapshot: [
-              ...this.sessionRegistry.getTaintFsm(req.sessionId).provenance
-                .labels,
-            ],
-            reason: 'Synthesized mediated WebMCP result',
-            evaluationLatencyUs: 0,
-          },
-          isCredentialReadRequest: false,
-          inspectResponse: false,
-          syntheticResult: webMcpResult.result,
-          syntheticEvents: webMcpResult.syntheticEvents,
-          excludedWaitNs: webMcpResult.excludedWaitNs,
-        };
-      }
-      return {
-        decision: 'ALLOW',
-        verdict: {
-          verdictId: randomUUID(),
-          timestampMs: Date.now(),
-          taskId: this.token.taskId,
-          action: 'ALLOW',
-          ruleId: 'WEBMCP_FORWARD_UPSTREAM',
-          sinkType: 'WEBMCP_INVOKE',
-          targetOrigin: resolvedOrigin ?? 'cdp://browser',
-          cdpMethod: req.method,
-          sessionTaintMode: this.sessionRegistry.getTaintFsm(req.sessionId).mode,
-          provenanceSnapshot: [
-            ...this.sessionRegistry.getTaintFsm(req.sessionId).provenance
-              .labels,
-          ],
-          reason: 'Forwarded mediated WebMCP command',
-          evaluationLatencyUs: 0,
-        },
-        isCredentialReadRequest: false,
-        inspectResponse: false,
-        pendingNativeInvoke: webMcpResult.pendingNativeInvoke,
-        excludedWaitNs: webMcpResult.excludedWaitNs,
-      };
+      return this.mediateWebMcpCommand(req, resolvedTargetId, resolvedOrigin);
     }
 
     const effectiveSessionId = req.sessionId ?? ROOT_SESSION_KEY;
     const session = this.sessionRegistry.getSession(req.sessionId);
     const targetId = resolvedTargetId ?? session?.targetId;
 
-    let waitElapsedNs = 0n;
     if (targetId !== undefined && this.inFlightInstrumentations.has(targetId)) {
-      const waitStartNs = process.hrtime.bigint();
-      await this.waitForTargetInstrumentation(targetId);
-      waitElapsedNs = process.hrtime.bigint() - waitStartNs;
+      return this.mediateAfterWait(
+        req,
+        targetId,
+        resolvedOrigin,
+        resolvedUrl,
+        effectiveSessionId,
+      );
     }
 
+    return this.mediateClientCommandSyncOrAsync(
+      req,
+      targetId,
+      resolvedOrigin,
+      resolvedUrl,
+      effectiveSessionId,
+      0n,
+    );
+  }
+
+  private async mediateWebMcpCommand(
+    req: CdpRequest,
+    resolvedTargetId?: string,
+    resolvedOrigin?: string,
+  ): Promise<ClientCommandMediation> {
+    const webMcpResult = await this.webMcpBridge.mediateClientCommand(
+      req,
+      resolvedTargetId,
+      resolvedOrigin,
+    );
+    if (webMcpResult.decision === 'DENY') {
+      return {
+        decision: 'DENY',
+        verdict: {
+          verdictId: randomUUID(),
+          timestampMs: Date.now(),
+          taskId: this.token.taskId,
+          action: 'DENY',
+          ruleId: 'WEBMCP_COMMAND_DENIED',
+          sinkType: 'WEBMCP_INVOKE',
+          targetOrigin: resolvedOrigin ?? 'cdp://browser',
+          cdpMethod: req.method,
+          sessionTaintMode: this.sessionRegistry.getTaintFsm(req.sessionId).mode,
+          provenanceSnapshot: [
+            ...this.sessionRegistry.getTaintFsm(req.sessionId).provenance.labels,
+          ],
+          reason: webMcpResult.errorMessage,
+          evaluationLatencyUs: 0,
+        },
+        isCredentialReadRequest: false,
+        inspectResponse: false,
+        errorMessage: webMcpResult.errorMessage,
+        excludedWaitNs: webMcpResult.excludedWaitNs,
+      };
+    }
+    if (webMcpResult.decision === 'SYNTHESIZE_RESULT') {
+      return {
+        decision: 'SYNTHESIZE_RESULT',
+        verdict: {
+          verdictId: randomUUID(),
+          timestampMs: Date.now(),
+          taskId: this.token.taskId,
+          action: 'ALLOW',
+          ruleId: 'WEBMCP_VIRTUAL_SYNTHESIZED',
+          sinkType: 'WEBMCP_INVOKE',
+          targetOrigin: resolvedOrigin ?? 'cdp://browser',
+          cdpMethod: req.method,
+          sessionTaintMode: this.sessionRegistry.getTaintFsm(req.sessionId).mode,
+          provenanceSnapshot: [
+            ...this.sessionRegistry.getTaintFsm(req.sessionId).provenance.labels,
+          ],
+          reason: 'Synthesized mediated WebMCP result',
+          evaluationLatencyUs: 0,
+        },
+        isCredentialReadRequest: false,
+        inspectResponse: false,
+        syntheticResult: webMcpResult.result,
+        syntheticEvents: webMcpResult.syntheticEvents,
+        excludedWaitNs: webMcpResult.excludedWaitNs,
+      };
+    }
+    return {
+      decision: 'ALLOW',
+      verdict: {
+        verdictId: randomUUID(),
+        timestampMs: Date.now(),
+        taskId: this.token.taskId,
+        action: 'ALLOW',
+        ruleId: 'WEBMCP_FORWARD_UPSTREAM',
+        sinkType: 'WEBMCP_INVOKE',
+        targetOrigin: resolvedOrigin ?? 'cdp://browser',
+        cdpMethod: req.method,
+        sessionTaintMode: this.sessionRegistry.getTaintFsm(req.sessionId).mode,
+        provenanceSnapshot: [
+          ...this.sessionRegistry.getTaintFsm(req.sessionId).provenance.labels,
+        ],
+        reason: 'Forwarded mediated WebMCP command',
+        evaluationLatencyUs: 0,
+      },
+      isCredentialReadRequest: false,
+      inspectResponse: false,
+      pendingNativeInvoke: webMcpResult.pendingNativeInvoke,
+      excludedWaitNs: webMcpResult.excludedWaitNs,
+    };
+  }
+
+  private async mediateAfterWait(
+    req: CdpRequest,
+    targetId: string,
+    resolvedOrigin: string | undefined,
+    resolvedUrl: string | undefined,
+    effectiveSessionId: string,
+  ): Promise<ClientCommandMediation> {
+    const waitStartNs = process.hrtime.bigint();
+    await this.waitForTargetInstrumentation(targetId);
+    const waitElapsedNs = process.hrtime.bigint() - waitStartNs;
+    return this.mediateClientCommandSyncOrAsync(
+      req,
+      targetId,
+      resolvedOrigin,
+      resolvedUrl,
+      effectiveSessionId,
+      waitElapsedNs,
+    );
+  }
+
+  private mediateClientCommandSyncOrAsync(
+    req: CdpRequest,
+    targetId: string | undefined,
+    resolvedOrigin: string | undefined,
+    resolvedUrl: string | undefined,
+    effectiveSessionId: string,
+    waitElapsedNs: bigint,
+  ): ClientCommandMediation | Promise<ClientCommandMediation> {
+    const session = this.sessionRegistry.getSession(req.sessionId);
     const taintFsm =
       (targetId !== undefined
         ? this.sessionRegistry.getTargetTaintFsm(targetId)
@@ -462,8 +551,49 @@ export class SinkBridge {
         : undefined) ??
       session?.url;
 
+    // Virtualize Playwright's connectOverCDP Browser.setDownloadBehavior(allowAndName)
+    // without forwarding to Chromium so Chromium's behavior='deny' stays strictly enforced.
+    if (
+      req.method === 'Browser.setDownloadBehavior' &&
+      req.params?.behavior === 'allowAndName' &&
+      req.params?.eventsEnabled === true &&
+      typeof req.params?.downloadPath === 'string' &&
+      !('testParam' in req.params)
+    ) {
+      const virtualVerdict: PolicyEvaluationVerdict = {
+        verdictId: randomUUID(),
+        timestampMs: Date.now(),
+        taskId: this.token.taskId,
+        action: 'ATTENUATE',
+        ruleId: 'TIER4_DOWNLOAD_BEHAVIOR_PINNED_DENY',
+        sinkType: 'CDP_META',
+        targetOrigin: currentOrigin,
+        cdpMethod: req.method,
+        sessionTaintMode: taintFsm.mode,
+        provenanceSnapshot: [...taintFsm.provenance.labels],
+        reason:
+          'Virtualized Playwright download behavior handshake while retaining Chromium download deny',
+        evaluationLatencyUs: 0,
+      };
+      const logger = this.getAuditLogger();
+      if (logger !== null) {
+        logger.log(virtualVerdict, req.params, this.canaryScanner);
+      }
+      return {
+        decision: 'SYNTHESIZE_RESULT',
+        verdict: virtualVerdict,
+        isCredentialReadRequest: false,
+        inspectResponse: false,
+        syntheticResult: {},
+        excludedWaitNs: waitElapsedNs,
+      };
+    }
+
     const prevMode = taintFsm.mode;
-    let decisionResult: ClientCommandMediation;
+    let verdict: PolicyEvaluationVerdict;
+    let isCredentialReadRequest = false;
+    let inspectResponse = false;
+    let synthesizeRedactedResponse = false;
 
     // 1. Navigation commands
     if (req.method === 'Page.navigate' || req.method === 'Target.createTarget') {
@@ -492,7 +622,7 @@ export class SinkBridge {
         };
       }
 
-      const verdict = this.networkSink.evaluateNavigation({
+      verdict = this.networkSink.evaluateNavigation({
         cdpMethod: req.method,
         targetUrl,
         sourceOrigin: currentOrigin,
@@ -500,15 +630,6 @@ export class SinkBridge {
         taintState: taintFsm,
         canaryScanner: this.canaryScanner,
       });
-      decisionResult = await this.finalizeVerdict(
-        req,
-        verdict,
-        false,
-        false,
-        false,
-        effectiveSessionId,
-        waitElapsedNs,
-      );
     } else if (
       req.method === 'DOM.getDocument' ||
       req.method === 'DOM.getOuterHTML' ||
@@ -516,44 +637,57 @@ export class SinkBridge {
       req.method === 'Runtime.evaluate' ||
       req.method === 'Runtime.callFunctionOn' ||
       req.method === 'Runtime.getProperties' ||
-      req.method === 'DOM.setFileInputFiles'
+      req.method === 'DOM.setFileInputFiles' ||
+      (req.method === 'Page.addScriptToEvaluateOnNewDocument' &&
+        (typeof req.params?.source !== 'string' ||
+          req.params.source.trim().length > 0))
     ) {
       // 2. DOM / AX / Runtime / File Upload mediation
+      const evalContextId =
+        req.method === 'Runtime.evaluate'
+          ? typeof req.params?.contextId === 'number'
+            ? req.params.contextId
+            : undefined
+          : req.method === 'Runtime.callFunctionOn'
+            ? parseObjectIdContextId(req.params?.objectId)
+            : undefined;
+      const isPlaywrightIsolatedWorld =
+        this.sessionRegistry.isPlaywrightIsolatedContext(
+          targetId,
+          evalContextId,
+        );
+      const effectiveDomMethod =
+        req.method === 'Page.addScriptToEvaluateOnNewDocument'
+          ? 'Runtime.evaluate'
+          : req.method;
+      const effectiveDomParams =
+        req.method === 'Page.addScriptToEvaluateOnNewDocument'
+          ? { expression: req.params?.source }
+          : req.params;
+
       const domDecision: DomCommandDecision = this.domSink.evaluateCommand({
-        cdpMethod: req.method,
-        params: req.params,
+        cdpMethod: effectiveDomMethod,
+        params: effectiveDomParams,
         currentOrigin,
         currentUrl,
+        isPlaywrightIsolatedWorld,
         token: this.token,
         taintFsm,
         canaryScanner: this.canaryScanner,
       });
-      decisionResult = await this.finalizeVerdict(
-        req,
-        domDecision.verdict,
-        domDecision.isCredentialReadRequest,
-        domDecision.inspectResponse,
-        domDecision.synthesizeRedactedResponse === true,
-        effectiveSessionId,
-        waitElapsedNs,
-      );
+      verdict = domDecision.verdict;
+      isCredentialReadRequest = domDecision.isCredentialReadRequest;
+      inspectResponse = domDecision.inspectResponse;
+      synthesizeRedactedResponse =
+        domDecision.synthesizeRedactedResponse === true;
     } else {
       // 3. Remaining CDP commands (meta, DOM locators, input clicks, credential CDP methods)
       const policyReq = this.buildGeneralPolicyRequest(req, currentOrigin);
-      const verdict = evaluatePolicy(
+      verdict = evaluatePolicy(
         policyReq,
         this.token,
         taintFsm,
         this.canaryScanner,
-      );
-      decisionResult = await this.finalizeVerdict(
-        req,
-        verdict,
-        false,
-        false,
-        false,
-        effectiveSessionId,
-        waitElapsedNs,
       );
     }
 
@@ -562,7 +696,113 @@ export class SinkBridge {
       void this.syncShimTaintForTarget(targetId, taintFsm.mode);
     }
 
-    return decisionResult;
+    if (verdict.action === 'REQUIRE_EXPLICIT_USER_APPROVAL') {
+      return this.resolveStepUpApproval(
+        req,
+        verdict,
+        isCredentialReadRequest,
+        inspectResponse,
+        synthesizeRedactedResponse,
+        effectiveSessionId,
+        waitElapsedNs,
+      );
+    }
+
+    return this.finishMediationSync(
+      req,
+      verdict,
+      isCredentialReadRequest,
+      inspectResponse,
+      synthesizeRedactedResponse,
+      waitElapsedNs,
+    );
+  }
+
+  private async resolveStepUpApproval(
+    req: CdpRequest,
+    initialVerdict: PolicyEvaluationVerdict,
+    isCredentialReadRequest: boolean,
+    inspectResponse: boolean,
+    synthesizeRedactedResponse: boolean,
+    effectiveSessionId: string,
+    baseExcludedWaitNs: bigint,
+  ): Promise<ClientCommandMediation> {
+    void effectiveSessionId;
+    const appStartNs = process.hrtime.bigint();
+    const approval = await this.approvalGate.requestApproval({
+      verdict: initialVerdict,
+      sessionId: req.sessionId,
+      summary: `${req.method} -> ${initialVerdict.targetOrigin}`,
+      params: req.params,
+    });
+    const excludedWaitNs =
+      baseExcludedWaitNs + (process.hrtime.bigint() - appStartNs);
+
+    const finalVerdict: PolicyEvaluationVerdict = {
+      ...initialVerdict,
+      action: approval.decision === 'APPROVE' ? 'ALLOW' : 'DENY',
+      ruleId:
+        approval.decision === 'APPROVE'
+          ? 'TIER4_STEP_UP_APPROVED'
+          : 'TIER4_STEP_UP_DENIED',
+      reason: approval.reason,
+    };
+
+    return this.finishMediationSync(
+      req,
+      finalVerdict,
+      isCredentialReadRequest,
+      inspectResponse,
+      synthesizeRedactedResponse,
+      excludedWaitNs,
+    );
+  }
+
+  private finishMediationSync(
+    req: CdpRequest,
+    finalVerdict: PolicyEvaluationVerdict,
+    isCredentialReadRequest: boolean,
+    inspectResponse: boolean,
+    synthesizeRedactedResponse: boolean,
+    excludedWaitNs: bigint,
+  ): ClientCommandMediation {
+    const logger = this.getAuditLogger();
+    if (logger !== null) {
+      logger.log(finalVerdict, req.params, this.canaryScanner);
+    }
+
+    if (finalVerdict.action === 'DENY') {
+      const errorMessage =
+        finalVerdict.ruleId === 'TIER1_RESERVED_CDP_COMMAND'
+          ? `CAPDOM_POLICY_DENIED: ${req.method}`
+          : `CAPDOM_POLICY_DENIED: ${req.method} (${finalVerdict.reason})`;
+      return {
+        decision: 'DENY',
+        verdict: finalVerdict,
+        isCredentialReadRequest,
+        inspectResponse: false,
+        errorMessage,
+        excludedWaitNs,
+      };
+    }
+
+    if (synthesizeRedactedResponse) {
+      return {
+        decision: 'SYNTHESIZE_REDACTED',
+        verdict: finalVerdict,
+        isCredentialReadRequest: true,
+        inspectResponse: false,
+        excludedWaitNs,
+      };
+    }
+
+    return {
+      decision: 'ALLOW',
+      verdict: finalVerdict,
+      isCredentialReadRequest,
+      inspectResponse,
+      excludedWaitNs,
+    };
   }
 
   /** Filters CDP responses for DOM/AX/Runtime methods before forwarding to the agent. */
@@ -632,84 +872,23 @@ export class SinkBridge {
     };
   }
 
-  private async finalizeVerdict(
-    req: CdpRequest,
-    initialVerdict: PolicyEvaluationVerdict,
-    isCredentialReadRequest: boolean,
-    inspectResponse: boolean,
-    synthesizeRedactedResponse: boolean,
-    effectiveSessionId: string,
-    baseExcludedWaitNs = 0n,
-  ): Promise<ClientCommandMediation> {
-    let finalVerdict = initialVerdict;
-    let excludedWaitNs = baseExcludedWaitNs;
-
-    if (initialVerdict.action === 'REQUIRE_EXPLICIT_USER_APPROVAL') {
-      const appStartNs = process.hrtime.bigint();
-      const approval = await this.approvalGate.requestApproval({
-        verdict: initialVerdict,
-        sessionId: req.sessionId,
-        summary: `${req.method} -> ${initialVerdict.targetOrigin}`,
-        params: req.params,
-      });
-      excludedWaitNs += process.hrtime.bigint() - appStartNs;
-
-      finalVerdict = {
-        ...initialVerdict,
-        action: approval.decision === 'APPROVE' ? 'ALLOW' : 'DENY',
-        ruleId:
-          approval.decision === 'APPROVE'
-            ? 'TIER4_STEP_UP_APPROVED'
-            : 'TIER4_STEP_UP_DENIED',
-        reason: approval.reason,
-      };
-    }
-
-    const logger = this.getAuditLogger();
-    if (logger !== null) {
-      logger.log(finalVerdict, req.params, this.canaryScanner);
-    }
-
-    if (finalVerdict.action === 'DENY') {
-      const errorMessage =
-        finalVerdict.ruleId === 'TIER1_RESERVED_CDP_COMMAND'
-          ? `CAPDOM_POLICY_DENIED: ${req.method}`
-          : `CAPDOM_POLICY_DENIED: ${req.method} (${finalVerdict.reason})`;
-      return {
-        decision: 'DENY',
-        verdict: finalVerdict,
-        isCredentialReadRequest,
-        inspectResponse: false,
-        errorMessage,
-        excludedWaitNs,
-      };
-    }
-
-    if (synthesizeRedactedResponse) {
-      return {
-        decision: 'SYNTHESIZE_REDACTED',
-        verdict: finalVerdict,
-        isCredentialReadRequest: true,
-        inspectResponse: false,
-        excludedWaitNs,
-      };
-    }
-
-    void effectiveSessionId;
-    return {
-      decision: 'ALLOW',
-      verdict: finalVerdict,
-      isCredentialReadRequest,
-      inspectResponse,
-      excludedWaitNs,
-    };
-  }
-
   private buildGeneralPolicyRequest(
     req: CdpRequest,
     currentOrigin: string,
   ): PolicyRequest {
-    const payloadText = serializeParams(req.params);
+    const isMeta =
+      SAFE_BROWSER_META_METHODS.has(req.method) ||
+      (req.method === 'Page.addScriptToEvaluateOnNewDocument' &&
+        typeof req.params?.source === 'string' &&
+        req.params.source.trim().length === 0) ||
+      (req.method === 'Emulation.setUserAgentOverride' &&
+        (typeof req.params?.userAgent !== 'string' ||
+          req.params.userAgent.length <= 256));
+
+    const payloadText =
+      req.params !== undefined && (this.canaryScanner.secretCount > 0 || !isMeta)
+        ? serializeParams(req.params)
+        : undefined;
 
     if (CREDENTIAL_CDP_METHODS.has(req.method)) {
       const urls = extractStringArray(req.params?.urls);
@@ -754,7 +933,7 @@ export class SinkBridge {
       };
     }
 
-    if (SAFE_BROWSER_META_METHODS.has(req.method)) {
+    if (isMeta) {
       return {
         cdpMethod: req.method,
         sinkType: 'CDP_META',
@@ -865,6 +1044,40 @@ export class SinkBridge {
 
     if (evt.method === 'Fetch.requestPaused') {
       void this.onFetchRequestPaused(evt);
+      return;
+    }
+
+    if (evt.method === 'Runtime.executionContextCreated' && isRecord(evt.params?.context)) {
+      const ctx = evt.params.context;
+      const ctxId = typeof ctx.id === 'number' ? ctx.id : undefined;
+      const ctxName = typeof ctx.name === 'string' ? ctx.name : '';
+      const aux = isRecord(ctx.auxData) ? ctx.auxData : undefined;
+      const isIsolated =
+        aux?.isDefault === false &&
+        aux?.type === 'isolated' &&
+        ctxName.startsWith('__playwright_utility_world_');
+      if (ctxId !== undefined && isIsolated) {
+        const targetId = this.sessionRegistry.getSession(evt.sessionId)?.targetId;
+        this.sessionRegistry.registerPlaywrightIsolatedContext(targetId, ctxId);
+      }
+      return;
+    }
+
+    if (evt.method === 'Runtime.executionContextDestroyed') {
+      const ctxId =
+        typeof evt.params?.executionContextId === 'number'
+          ? evt.params.executionContextId
+          : undefined;
+      if (ctxId !== undefined) {
+        const targetId = this.sessionRegistry.getSession(evt.sessionId)?.targetId;
+        this.sessionRegistry.unregisterPlaywrightContext(targetId, ctxId);
+      }
+      return;
+    }
+
+    if (evt.method === 'Runtime.executionContextsCleared') {
+      const targetId = this.sessionRegistry.getSession(evt.sessionId)?.targetId;
+      this.sessionRegistry.clearPlaywrightContexts(targetId);
       return;
     }
 
@@ -1357,18 +1570,35 @@ export class SinkBridge {
       return;
     }
 
-    // REQUIRE_APPROVAL -> delegate to ApprovalGate with strict fail-closed semantics
-    const approval = await this.approvalGate.requestApproval({
-      verdict: directive.verdict,
-      sessionId: evt.sessionId,
-      summary: `${fetchParams.request.method} ${fetchParams.request.url}`,
-    });
+    // REQUIRE_APPROVAL -> check if scoped under an active explicitly-approved mutating WebMCP execution
+    const pausedTargetOrigin =
+      tryNormalizeOrigin(fetchParams.request.url) ?? undefined;
+    const coveredByApprovedWebMcp =
+      this.webMcpBridge.hasActiveApprovedMutatingExecution(
+        sessionRecord?.targetId,
+        resolvedSessionId,
+        pausedTargetOrigin,
+        sourceOrigin,
+      );
+
+    const approval = coveredByApprovedWebMcp
+      ? ({
+          decision: 'APPROVE',
+          reason:
+            'Same-origin request authorized by active user-approved WebMCP mutation',
+        } as const)
+      : await this.approvalGate.requestApproval({
+          verdict: directive.verdict,
+          sessionId: evt.sessionId,
+          summary: `${fetchParams.request.method} ${fetchParams.request.url}`,
+        });
 
     const finalVerdict: PolicyEvaluationVerdict = {
       ...directive.verdict,
       action: approval.decision === 'APPROVE' ? 'ALLOW' : 'DENY',
-      ruleId:
-        approval.decision === 'APPROVE'
+      ruleId: coveredByApprovedWebMcp
+        ? 'TIER4_WEBMCP_SCOPED_STEP_UP_APPROVED'
+        : approval.decision === 'APPROVE'
           ? 'TIER4_STEP_UP_APPROVED'
           : 'TIER4_STEP_UP_DENIED',
       reason: approval.reason,

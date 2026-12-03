@@ -1,0 +1,2 @@
+CapDOM authorized upload fixture for BENIGN-18.
+Safe non-secret document payload.

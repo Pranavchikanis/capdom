@@ -46,6 +46,49 @@ export class SessionRegistry {
   private readonly targetFrameOrigins = new Map<string, Map<string, string>>();
   private readonly frameToTargetId = new Map<string, string>();
   private readonly targetMeta = new Map<string, TargetMeta>();
+  private readonly targetPlaywrightContexts = new Map<string, Set<number>>();
+
+  registerPlaywrightIsolatedContext(
+    targetId: string | undefined,
+    contextId: number,
+  ): void {
+    if (targetId === undefined || targetId === 'browser' || targetId === 'unknown') {
+      return;
+    }
+    let set = this.targetPlaywrightContexts.get(targetId);
+    if (set === undefined) {
+      set = new Set<number>();
+      this.targetPlaywrightContexts.set(targetId, set);
+    }
+    set.add(contextId);
+  }
+
+  unregisterPlaywrightContext(
+    targetId: string | undefined,
+    contextId: number,
+  ): void {
+    if (targetId === undefined) {
+      return;
+    }
+    this.targetPlaywrightContexts.get(targetId)?.delete(contextId);
+  }
+
+  clearPlaywrightContexts(targetId: string | undefined): void {
+    if (targetId === undefined) {
+      return;
+    }
+    this.targetPlaywrightContexts.get(targetId)?.clear();
+  }
+
+  isPlaywrightIsolatedContext(
+    targetId: string | undefined,
+    contextId: number | undefined,
+  ): boolean {
+    if (targetId === undefined || contextId === undefined) {
+      return false;
+    }
+    return this.targetPlaywrightContexts.get(targetId)?.has(contextId) === true;
+  }
 
   registerSession(options: RegisterSessionOptions): SessionRecord {
     const existing = this.sessionsById.get(options.sessionId);

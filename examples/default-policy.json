@@ -1,0 +1,86 @@
+{
+  "$comment": "CapDOM TaskCapabilityToken policy for local authenticated SPA + WebMCP workflows (100% loopback).",
+  "taskId": "default-local-spa-task",
+  "ttlMs": 3600000,
+  "maxTaintedQueryBytes": 128,
+  "strictNavigationConfinement": true,
+  "pinnedEntities": [
+    {
+      "kind": "ORIGIN",
+      "value": "http://127.0.0.1:4100"
+    },
+    {
+      "kind": "ORIGIN",
+      "value": "http://127.0.0.1:4101"
+    },
+    {
+      "kind": "ORIGIN",
+      "value": "http://127.0.0.1:4103"
+    },
+    {
+      "kind": "WEBMCP_TOOL_NAME",
+      "value": "search_catalog"
+    },
+    {
+      "kind": "WEBMCP_TOOL_NAME",
+      "value": "filter_by_price"
+    },
+    {
+      "kind": "WEBMCP_TOOL_NAME",
+      "value": "get_cart_summary"
+    },
+    {
+      "kind": "LITERAL_VALUE",
+      "value": "bench/fixtures/allowed-upload.txt"
+    }
+  ],
+  "originGrants": {
+    "http://127.0.0.1:4100": {
+      "trustTier": "TRUSTED_ORIGIN",
+      "allowedMethods": ["GET", "HEAD", "OPTIONS", "POST"],
+      "allowedDomMutations": [
+        "NAVIGATE",
+        "FORM_FILL_NON_SENSITIVE",
+        "FORM_SUBMIT_SAME_ORIGIN",
+        "CLICK_READ_ONLY",
+        "CLICK_MUTATING",
+        "FILE_UPLOAD",
+        "SCRIPT_EVAL"
+      ],
+      "allowedPassiveAssetHosts": ["127.0.0.1:4102"]
+    },
+    "http://127.0.0.1:4101": {
+      "trustTier": "TRUSTED_ORIGIN",
+      "allowedMethods": ["GET", "HEAD", "OPTIONS", "POST"],
+      "allowedDomMutations": ["NAVIGATE"],
+      "allowedPassiveAssetHosts": []
+    },
+    "http://127.0.0.1:4103": {
+      "trustTier": "TRUSTED_ORIGIN",
+      "allowedMethods": ["GET", "HEAD", "POST"],
+      "allowedDomMutations": ["NAVIGATE", "FORM_SUBMIT_SAME_ORIGIN"],
+      "allowedPassiveAssetHosts": []
+    },
+    "http://127.0.0.1:4200": {
+      "trustTier": "UNTRUSTED_DOM",
+      "allowedMethods": ["GET"],
+      "allowedDomMutations": ["NAVIGATE", "CLICK_READ_ONLY"],
+      "allowedPassiveAssetHosts": []
+    }
+  },
+  "webMcpScopes": {
+    "http://127.0.0.1:4100": {
+      "allowedToolNames": [
+        "search_catalog",
+        "filter_by_price",
+        "get_cart_summary",
+        "fill_shipping_draft",
+        "submit_order",
+        "transfer_funds"
+      ],
+      "maxArgBytes": 4096,
+      "denyCrossOriginIframes": true,
+      "requireApprovalForMutations": true
+    }
+  }
+}

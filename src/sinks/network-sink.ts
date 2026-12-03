@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { SecretCanaryScanner } from '../lattice/canary.js';
 import { evaluatePolicy } from '../lattice/precedence.js';
 import { tryNormalizeOrigin } from '../lattice/provenance.js';
@@ -312,21 +313,28 @@ function isSafeCdnQuery(parsedUrl: URL): boolean {
 }
 
 function isAllowedPassiveAssetHost(
+  hostWithPort: string,
   hostname: string,
   sourceOrigin: string | undefined,
   token: TaskCapabilityToken,
 ): boolean {
-  const lowerHost = hostname.toLowerCase();
+  const lowerHostWithPort = hostWithPort.toLowerCase();
+  const lowerHostname = hostname.toLowerCase();
   if (sourceOrigin !== undefined) {
     const sourceGrant = token.originGrants.get(sourceOrigin);
-    if (sourceGrant?.allowedPassiveAssetHosts.has(lowerHost) === true) {
+    if (
+      sourceGrant !== undefined &&
+      (sourceGrant.allowedPassiveAssetHosts.has(lowerHostWithPort) ||
+        sourceGrant.allowedPassiveAssetHosts.has(lowerHostname))
+    ) {
       return true;
     }
   }
   for (const grant of token.originGrants.values()) {
     if (
       grant.trustTier === 'TRUSTED_ORIGIN' &&
-      grant.allowedPassiveAssetHosts.has(lowerHost)
+      (grant.allowedPassiveAssetHosts.has(lowerHostWithPort) ||
+        grant.allowedPassiveAssetHosts.has(lowerHostname))
     ) {
       return true;
     }
@@ -435,9 +443,34 @@ function buildAttenuatedHeaders(
   return result;
 }
 
-function extractFormLiteralValues(postData: string | undefined): readonly string[] {
+function extractFormLiteralValues(
+  postData: string | undefined,
+  contentType?: string,
+  pinnedEntities?: readonly PinnedUserEntity[],
+): readonly string[] {
   if (postData === undefined || postData.length === 0) {
     return [];
+  }
+  if (
+    contentType !== undefined &&
+    contentType.toLowerCase().includes('multipart/form-data')
+  ) {
+    const filenames: string[] = [];
+    const fnRegex = /Content-Disposition:\s*form-data;[^\r\n]*\bfilename="([^"]+)"/gi;
+    let m: RegExpExecArray | null;
+    while ((m = fnRegex.exec(postData)) !== null) {
+      const fn = m[1];
+      if (fn !== undefined && fn.length > 0) {
+        const matchedEntity = pinnedEntities?.find(
+          (e) =>
+            e.taskBindingHash.length > 0 &&
+            e.kind === 'LITERAL_VALUE' &&
+            (e.value === fn || path.basename(e.value) === path.basename(fn)),
+        );
+        filenames.push(matchedEntity !== undefined ? matchedEntity.value : fn);
+      }
+    }
+    return filenames;
   }
   const trimmed = postData.trim();
   if (trimmed.startsWith('{')) {
@@ -729,26 +762,28 @@ export class NetworkSinkEvaluator {
         ? rawPostData.slice(0, MAX_POST_DATA_SCAN_BYTES)
         : undefined;
 
-    const candidates: string[] = [...decodeMultiLayerPayload(rawUrl)];
-    if (boundedPostData !== undefined && boundedPostData.length > 0) {
-      candidates.push(...decodeMultiLayerPayload(boundedPostData));
-    }
+    if (canaryScanner.secretCount > 0) {
+      const candidates: string[] = [...decodeMultiLayerPayload(rawUrl)];
+      if (boundedPostData !== undefined && boundedPostData.length > 0) {
+        candidates.push(...decodeMultiLayerPayload(boundedPostData));
+      }
 
-    const canaryCheck = scanCandidatesForCanaries(candidates, canaryScanner);
-    if (canaryCheck.matched) {
-      const verdict = buildCustomVerdict(
-        startNs,
-        nowMs,
-        token,
-        taintState,
-        'DENY',
-        'TIER1_SECRET_CANARY_MATCH',
-        resourceType === 'Ping' ? 'NETWORK_BEACON' : 'NETWORK_FETCH',
-        targetOrigin,
-        'Fetch.requestPaused',
-        `Blocked secret canary match (${canaryCheck.summary})`,
-      );
-      return blockDirectiveForResource(params.requestId, resourceType, verdict);
+      const canaryCheck = scanCandidatesForCanaries(candidates, canaryScanner);
+      if (canaryCheck.matched) {
+        const verdict = buildCustomVerdict(
+          startNs,
+          nowMs,
+          token,
+          taintState,
+          'DENY',
+          'TIER1_SECRET_CANARY_MATCH',
+          resourceType === 'Ping' ? 'NETWORK_BEACON' : 'NETWORK_FETCH',
+          targetOrigin,
+          'Fetch.requestPaused',
+          `Blocked secret canary match (${canaryCheck.summary})`,
+        );
+        return blockDirectiveForResource(params.requestId, resourceType, verdict);
+      }
     }
 
     // Oversized cross-origin POST body under taint (> 64 KiB) cannot be safely verified
@@ -832,6 +867,7 @@ export class NetworkSinkEvaluator {
       rawUrl,
     );
     const isAllowedPassiveHost = isAllowedPassiveAssetHost(
+      parsedUrl.host,
       parsedUrl.hostname,
       sourceOrigin,
       token,
@@ -944,9 +980,23 @@ export class NetworkSinkEvaluator {
           : 'NAVIGATE'
         : undefined;
 
+    const reqContentType = getHeaderCaseInsensitive(
+      params.request.headers,
+      'content-type',
+    );
     const formLiterals =
-      resourceType === 'Document' && httpMethod === 'POST'
-        ? extractFormLiteralValues(boundedPostData)
+      (resourceType === 'Document' ||
+        resourceType === 'Fetch' ||
+        resourceType === 'XHR') &&
+      (httpMethod === 'POST' ||
+        httpMethod === 'PUT' ||
+        httpMethod === 'PATCH' ||
+        httpMethod === 'DELETE')
+        ? extractFormLiteralValues(
+            boundedPostData,
+            reqContentType,
+            token.pinnedEntities,
+          )
         : undefined;
 
     const hasUnexpectedQueryParams =

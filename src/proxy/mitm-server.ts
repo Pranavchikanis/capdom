@@ -17,7 +17,7 @@ import {
   type CdpResponse,
 } from './cdp-types.js';
 import { ROOT_SESSION_KEY, SessionRegistry } from './session-state.js';
-import { INTERNAL_CDP_ID_BASE, SinkBridge } from './sink-bridge.js';
+import { INTERNAL_CDP_ID_BASE, SinkBridge, type ClientCommandMediation } from './sink-bridge.js';
 import type { PendingNativeInvocation } from './webmcp-bridge.js';
 
 export { INTERNAL_CDP_ID_BASE };
@@ -61,9 +61,12 @@ interface ConnectionContext {
   readonly boundTargetId?: string;
   readonly pendingClientFrames: string[];
   upstreamOpen: boolean;
+  clientActive: boolean;
+  clientAutoAttachEnabled: boolean;
+  readonly autoAttachSessions: Set<string>;
   nextSurrogateId: number;
-  clientChain: Promise<void>;
   readonly pendingNavigations: Map<number, PendingNavigation>;
+  readonly pendingIsolatedWorlds: Map<number, string | undefined>;
   readonly pendingInspectedResponses: Map<number, PendingInspectedResponse>;
   readonly pendingNativeInvokes: Map<
     number,
@@ -314,10 +317,11 @@ export class CapDomMitmServer {
     res: http.ServerResponse,
   ): Promise<void> {
     const reqUrl = new URL(req.url ?? '/', `http://${this.listenHost}`);
+    const normalizedPathname = reqUrl.pathname.replace(/\/+$/, '') || '/';
     const isDiscoveryPath =
-      reqUrl.pathname === '/json/version' ||
-      reqUrl.pathname === '/json/list' ||
-      reqUrl.pathname === '/json';
+      normalizedPathname === '/json/version' ||
+      normalizedPathname === '/json/list' ||
+      normalizedPathname === '/json';
 
     if (req.method !== 'GET' || !isDiscoveryPath) {
       res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
@@ -326,7 +330,7 @@ export class CapDomMitmServer {
     }
 
     const targetUrl = new URL(
-      `${reqUrl.pathname}${reqUrl.search}`,
+      `${normalizedPathname}${reqUrl.search}`,
       this.upstreamHttpUrl,
     );
 
@@ -444,9 +448,12 @@ export class CapDomMitmServer {
       boundTargetId,
       pendingClientFrames: [],
       upstreamOpen: false,
+      clientActive: false,
+      clientAutoAttachEnabled: false,
+      autoAttachSessions: new Set<string>(),
       nextSurrogateId: 500_000_000,
-      clientChain: Promise.resolve(),
       pendingNavigations: new Map<number, PendingNavigation>(),
+      pendingIsolatedWorlds: new Map<number, string | undefined>(),
       pendingInspectedResponses: new Map<number, PendingInspectedResponse>(),
       pendingNativeInvokes: new Map<
         number,
@@ -462,21 +469,23 @@ export class CapDomMitmServer {
 
     upstreamWs.on('open', () => {
       conn.upstreamOpen = true;
-      while (conn.pendingClientFrames.length > 0) {
-        const frame = conn.pendingClientFrames.shift();
-        if (frame !== undefined) {
-          this.enqueueClientFrame(conn, frame);
-        }
-      }
+      this.drainClientQueue(conn);
     });
 
     clientWs.on('message', (data) => {
       const text = rawDataToUtf8(data);
-      if (!conn.upstreamOpen) {
+      if (!conn.upstreamOpen || conn.clientActive) {
         conn.pendingClientFrames.push(text);
         return;
       }
-      this.enqueueClientFrame(conn, text);
+      const pending = this.processClientFrame(conn, text);
+      if (pending !== null) {
+        conn.clientActive = true;
+        void pending.finally(() => {
+          conn.clientActive = false;
+          this.drainClientQueue(conn);
+        });
+      }
     });
 
     upstreamWs.on('message', (data) => {
@@ -500,22 +509,34 @@ export class CapDomMitmServer {
     upstreamWs.on('error', cleanup);
   }
 
-  private enqueueClientFrame(conn: ConnectionContext, rawText: string): void {
-    conn.clientChain = conn.clientChain.then(() =>
-      this.handleClientFrame(conn, rawText),
-    );
+  private drainClientQueue(conn: ConnectionContext): void {
+    while (!conn.clientActive && conn.upstreamOpen && conn.pendingClientFrames.length > 0) {
+      const frame = conn.pendingClientFrames.shift();
+      if (frame === undefined) {
+        continue;
+      }
+      const pending = this.processClientFrame(conn, frame);
+      if (pending !== null) {
+        conn.clientActive = true;
+        void pending.finally(() => {
+          conn.clientActive = false;
+          this.drainClientQueue(conn);
+        });
+        return;
+      }
+    }
   }
 
-  private async handleClientFrame(
+  private processClientFrame(
     conn: ConnectionContext,
     rawText: string,
-  ): Promise<void> {
+  ): Promise<void> | null {
     const startNs = process.hrtime.bigint();
     const parsed = parseCdpMessage(rawText);
 
     if (parsed === null || !isCdpRequest(parsed)) {
       this.recordLatencyNs(process.hrtime.bigint() - startNs);
-      return;
+      return null;
     }
 
     const sessionTargetId =
@@ -539,14 +560,49 @@ export class CapDomMitmServer {
         ? this.sessionRegistry.getTargetUrl(conn.boundTargetId)
         : undefined;
 
-    const mediation = await this.sinkBridge.mediateClientCommand(
+    const mediationOrPromise = this.sinkBridge.mediateClientCommand(
       parsed,
       resolvedTargetId,
       resolvedOrigin,
       resolvedUrl,
     );
 
-    const recordSteadyLatency = (): void => {
+    if (mediationOrPromise instanceof Promise) {
+      return mediationOrPromise.then((mediation) => {
+        this.applyClientCommandMediation(
+          conn,
+          parsed,
+          rawText,
+          resolvedTargetId,
+          resolvedOrigin,
+          mediation,
+          startNs,
+        );
+      });
+    }
+
+    this.applyClientCommandMediation(
+      conn,
+      parsed,
+      rawText,
+      resolvedTargetId,
+      resolvedOrigin,
+      mediationOrPromise,
+      startNs,
+    );
+    return null;
+  }
+
+  private applyClientCommandMediation(
+    conn: ConnectionContext,
+    parsed: CdpRequest,
+    rawText: string,
+    resolvedTargetId: string | undefined,
+    resolvedOrigin: string | undefined,
+    mediation: ClientCommandMediation,
+    startNs: bigint,
+  ): void {
+    const recordSteady = (): void => {
       const totalNs = process.hrtime.bigint() - startNs;
       const steadyNs =
         totalNs > mediation.excludedWaitNs
@@ -565,7 +621,7 @@ export class CapDomMitmServer {
       if (conn.clientWs.readyState === WebSocket.OPEN) {
         conn.clientWs.send(JSON.stringify(errResp));
       }
-      recordSteadyLatency();
+      recordSteady();
       return;
     }
 
@@ -586,7 +642,7 @@ export class CapDomMitmServer {
       if (conn.clientWs.readyState === WebSocket.OPEN) {
         conn.clientWs.send(JSON.stringify(synthetic));
       }
-      recordSteadyLatency();
+      recordSteady();
       return;
     }
 
@@ -609,8 +665,16 @@ export class CapDomMitmServer {
       if (conn.clientWs.readyState === WebSocket.OPEN) {
         conn.clientWs.send(JSON.stringify(synthetic));
       }
-      recordSteadyLatency();
+      recordSteady();
       return;
+    }
+
+    if (parsed.method === 'Target.setAutoAttach') {
+      if (parsed.sessionId === undefined) {
+        conn.clientAutoAttachEnabled = true;
+      } else {
+        conn.autoAttachSessions.add(parsed.sessionId);
+      }
     }
 
     if (
@@ -629,6 +693,21 @@ export class CapDomMitmServer {
       parsed,
       rawText,
     );
+
+    if (
+      parsed.method === 'Page.navigatedWithinDocument' &&
+      typeof parsed.params?.url === 'string'
+    ) {
+      // handled in upstream events
+    }
+
+    if (
+      parsed.method === 'Page.createIsolatedWorld' &&
+      typeof parsed.params?.worldName === 'string' &&
+      parsed.params.worldName.startsWith('__playwright_utility_world_')
+    ) {
+      conn.pendingIsolatedWorlds.set(upstreamId, resolvedTargetId);
+    }
 
     if (
       parsed.method === 'Page.navigate' &&
@@ -662,7 +741,7 @@ export class CapDomMitmServer {
       conn.upstreamWs.send(frameText);
     }
 
-    recordSteadyLatency();
+    recordSteady();
   }
 
   private prepareUpstreamClientFrame(
@@ -737,6 +816,22 @@ export class CapDomMitmServer {
       conn.internalSessionIds.has(resp.sessionId)
     ) {
       return;
+    }
+
+    const pendingIsolatedTarget = conn.pendingIsolatedWorlds.get(resp.id);
+    if (pendingIsolatedTarget !== undefined || conn.pendingIsolatedWorlds.has(resp.id)) {
+      conn.pendingIsolatedWorlds.delete(resp.id);
+      if ('result' in resp && typeof resp.result.executionContextId === 'number') {
+        const targetId =
+          pendingIsolatedTarget ??
+          (resp.sessionId !== undefined
+            ? this.sessionRegistry.getSession(resp.sessionId)?.targetId
+            : conn.boundTargetId);
+        this.sessionRegistry.registerPlaywrightIsolatedContext(
+          targetId,
+          resp.result.executionContextId,
+        );
+      }
     }
 
     const pendingNav = conn.pendingNavigations.get(resp.id);
@@ -857,7 +952,11 @@ export class CapDomMitmServer {
           : undefined;
       const waitingForDebugger = evt.params?.waitingForDebugger === true;
 
-      if (waitingForDebugger) {
+      const isClientAutoAttach =
+        conn.clientAutoAttachEnabled ||
+        (evt.sessionId !== undefined && conn.autoAttachSessions.has(evt.sessionId));
+
+      if (waitingForDebugger && !isClientAutoAttach) {
         if (attachedSessionId !== undefined) {
           conn.internalSessionIds.add(attachedSessionId);
         }
@@ -866,11 +965,13 @@ export class CapDomMitmServer {
 
       if (attachedSessionId !== undefined) {
         const pendingCount = conn.pendingAgentAttachTargets.get(targetId) ?? 0;
-        if (pendingCount > 0) {
-          if (pendingCount <= 1) {
-            conn.pendingAgentAttachTargets.delete(targetId);
-          } else {
-            conn.pendingAgentAttachTargets.set(targetId, pendingCount - 1);
+        if (pendingCount > 0 || isClientAutoAttach) {
+          if (pendingCount > 0) {
+            if (pendingCount <= 1) {
+              conn.pendingAgentAttachTargets.delete(targetId);
+            } else {
+              conn.pendingAgentAttachTargets.set(targetId, pendingCount - 1);
+            }
           }
           this.sessionRegistry.registerSession({
             sessionId: attachedSessionId,

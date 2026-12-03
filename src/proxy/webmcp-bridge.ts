@@ -64,6 +64,7 @@ export interface PendingNativeInvocation {
   readonly toolName: string;
   readonly toolKey?: string;
   readonly activateReadOnlyLock: boolean;
+  readonly approvedMutatingExecution?: boolean;
   readonly origin: string;
   readonly targetId?: string;
   readonly sessionId?: string;
@@ -196,6 +197,7 @@ export class WebMcpBridge {
     PendingNativeInvocation
   >();
   private readonly completedNativeInvocations = new Set<string>();
+  private readonly activeApprovedMutatingOrigins = new Map<string, string[]>();
 
   constructor(options: WebMcpBridgeOptions) {
     this.token = options.token;
@@ -226,6 +228,52 @@ export class WebMcpBridge {
     this.activeNativeInvocations.clear();
     this.revokedNativeInvocations.clear();
     this.completedNativeInvocations.clear();
+    this.activeApprovedMutatingOrigins.clear();
+  }
+
+  private pushApprovedMutatingOrigin(sandboxKey: string, origin: string): void {
+    let list = this.activeApprovedMutatingOrigins.get(sandboxKey);
+    if (list === undefined) {
+      list = [];
+      this.activeApprovedMutatingOrigins.set(sandboxKey, list);
+    }
+    list.push(origin);
+  }
+
+  private popApprovedMutatingOrigin(sandboxKey: string, origin: string): void {
+    const list = this.activeApprovedMutatingOrigins.get(sandboxKey);
+    if (list === undefined) {
+      return;
+    }
+    const idx = list.lastIndexOf(origin);
+    if (idx !== -1) {
+      list.splice(idx, 1);
+      if (list.length === 0) {
+        this.activeApprovedMutatingOrigins.delete(sandboxKey);
+      }
+    }
+  }
+
+  /**
+   * Returns `true` only while an explicitly approved mutating WebMCP invocation
+   * is actively in-flight on the matching sandbox & same-origin target.
+   */
+  hasActiveApprovedMutatingExecution(
+    targetId: string | undefined,
+    sessionId: string | undefined,
+    targetOrigin: string | undefined,
+    sourceOrigin: string | undefined,
+  ): boolean {
+    if (
+      targetOrigin === undefined ||
+      sourceOrigin === undefined ||
+      targetOrigin !== sourceOrigin
+    ) {
+      return false;
+    }
+    const sandboxKey = this.resolveSandboxKey(sessionId, targetId);
+    const activeOrigins = this.activeApprovedMutatingOrigins.get(sandboxKey);
+    return activeOrigins !== undefined && activeOrigins.includes(targetOrigin);
   }
 
   onFrameNavigated(
@@ -267,6 +315,9 @@ export class WebMcpBridge {
         void this.togglePageReadOnlyLock(meta.targetId, false);
       }
       return;
+    }
+    if (meta.approvedMutatingExecution) {
+      this.pushApprovedMutatingOrigin(meta.sandboxKey, meta.origin);
     }
     this.activeNativeInvocations.set(invocationId, fullMeta);
   }
@@ -672,6 +723,11 @@ export class WebMcpBridge {
       });
     }
 
+    const userApprovedMutatingTool =
+      !evalResult.activateReadOnlyLock &&
+      evalResult.verdict.action === 'REQUIRE_EXPLICIT_USER_APPROVAL' &&
+      finalVerdict.action === 'ALLOW';
+
     if (canInvokeNative) {
       if (evalResult.activateReadOnlyLock && targetId !== undefined) {
         const lockToggleStart = process.hrtime.bigint();
@@ -686,6 +742,7 @@ export class WebMcpBridge {
           toolName: effectiveToolName,
           toolKey: evalResult.toolKey,
           activateReadOnlyLock: evalResult.activateReadOnlyLock,
+          approvedMutatingExecution: userApprovedMutatingTool,
           origin: effectiveOrigin,
           targetId,
           sessionId: req.sessionId,
@@ -718,6 +775,9 @@ export class WebMcpBridge {
     let dispatchErrText = '';
 
     const execStartNs = process.hrtime.bigint();
+    if (userApprovedMutatingTool) {
+      this.pushApprovedMutatingOrigin(sandboxKey, effectiveOrigin);
+    }
     try {
       const expr = `window[${JSON.stringify(ctrlMeta.dispatchFnName)}](${JSON.stringify(ctrlMeta.dispatchToken)}, ${JSON.stringify(effectiveToolName)}, ${JSON.stringify(inputArgs)}, ${JSON.stringify(evalResult.activateReadOnlyLock)})`;
       const evalResp = await this.sendControlCommand(
@@ -744,6 +804,9 @@ export class WebMcpBridge {
       }
     } finally {
       excludedWaitNs += process.hrtime.bigint() - execStartNs;
+      if (userApprovedMutatingTool) {
+        this.popApprovedMutatingOrigin(sandboxKey, effectiveOrigin);
+      }
       if (evalResult.activateReadOnlyLock) {
         this.sandbox.endReadOnlyExecution(
           sandboxKey,
@@ -1008,6 +1071,9 @@ export class WebMcpBridge {
     ) {
       this.completedNativeInvocations.add(invocationId);
       this.activeNativeInvocations.delete(invocationId);
+      if (invMeta.approvedMutatingExecution) {
+        this.popApprovedMutatingOrigin(invMeta.sandboxKey, invMeta.origin);
+      }
       if (invMeta.activateReadOnlyLock) {
         this.sandbox.endReadOnlyExecution(
           invMeta.sandboxKey,
@@ -1089,6 +1155,9 @@ export class WebMcpBridge {
       this.activeNativeInvocations.delete(invId);
       this.revokedNativeInvocations.set(invId, meta);
       this.completedNativeInvocations.add(invId);
+      if (meta.approvedMutatingExecution) {
+        this.popApprovedMutatingOrigin(meta.sandboxKey, meta.origin);
+      }
       if (meta.activateReadOnlyLock) {
         this.sandbox.endReadOnlyExecution(
           meta.sandboxKey,

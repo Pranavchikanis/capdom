@@ -17,7 +17,7 @@ const ALLOWED_LAYER_IMPORTS = new Map([
   ['sinks', new Set(['lattice', 'sinks'])],
   ['webmcp', new Set(['lattice', 'webmcp'])],
   ['proxy', new Set(['lattice', 'audit', 'sinks', 'webmcp', 'proxy'])],
-  ['cli', new Set(['lattice', 'audit', 'sinks', 'webmcp', 'proxy', 'cli'])],
+  ['cli', new Set(['lattice', 'audit', 'proxy', 'cli'])],
 ]);
 
 /** Allowed external packages per layer (plus node:* stdlib everywhere). */
@@ -27,7 +27,7 @@ const ALLOWED_EXTERNALS = new Map([
   ['sinks', new Set()],
   ['webmcp', new Set()],
   ['proxy', new Set(['ws'])],
-  ['cli', new Set(['ws'])],
+  ['cli', new Set()],
 ]);
 
 function collectTsFiles(dir) {

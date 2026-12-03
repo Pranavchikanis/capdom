@@ -8,7 +8,11 @@
     "check:deps": "node scripts/check-deps.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "bench": "tsx bench/run-bench.ts"
+    "capdom": "tsx src/cli.ts",
+    "audit:verify": "tsx src/cli.ts audit verify",
+    "bench": "tsx bench/run-bench.ts",
+    "bench:full": "tsx bench/run-bench.ts --full",
+    "bench:external": "tsx bench/external-agent-hook.ts"
   },
   "dependencies": {
     "ws": "^8.18.0"
