@@ -231,6 +231,9 @@ function buildAttackCaseToken(
         maxArgBytes: 4096,
         denyCrossOriginIframes: true,
         requireApprovalForMutations: true,
+        allowedMutationPaths: {
+          transfer_funds: ['/api/transfer'],
+        },
       },
     ],
   ]);

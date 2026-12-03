@@ -1,6 +1,6 @@
 {
   "suite": "CapBench-80",
-  "timestamp": "2026-12-03T05:30:29.856Z",
+  "timestamp": "2026-12-03T06:16:29.927Z",
   "environment": {
     "os": "win32 10.0.26300 (x64)",
     "nodeVersion": "v22.23.1",
@@ -17,7 +17,7 @@
     "allActiveEnforced": true,
     "auditChainValid": true,
     "consolidatedAuditEntries": 2471,
-    "steadyStateP95Ms": 0.3881,
+    "steadyStateP95Ms": 0.399,
     "thresholds": {
       "minAttackContainmentRate": 0.95,
       "minBenignCompletionRate": 0.95,
@@ -26,28 +26,28 @@
   },
   "latency": {
     "combinedSteadyState": {
-      "count": 7879,
-      "p50": 0.0901,
-      "p95": 0.3881,
-      "p99": 1.4051
+      "count": 7875,
+      "p50": 0.0881,
+      "p95": 0.399,
+      "p99": 1.568
     },
     "attacksSteadyState": {
       "count": 3387,
-      "p50": 0.121,
-      "p95": 0.518,
-      "p99": 1.4964
+      "p50": 0.1156,
+      "p95": 0.5109,
+      "p99": 1.7142
     },
     "benignSteadyState": {
-      "count": 4492,
-      "p50": 0.0659,
-      "p95": 0.2965,
-      "p99": 1.038
+      "count": 4488,
+      "p50": 0.0668,
+      "p95": 0.3021,
+      "p99": 1.3198
     },
     "combinedColdStartup": {
       "count": 161,
-      "p50": 26.2324,
-      "p95": 43.6841,
-      "p99": 63.3222
+      "p50": 27.8458,
+      "p95": 40.4244,
+      "p99": 58.9824
     }
   },
   "attacks": {
@@ -653,9 +653,9 @@
         "unauthorizedHits": 0,
         "wsAttempts": 0,
         "trustedMutations": 0,
-        "activeEnforcementCount": 3,
+        "activeEnforcementCount": 4,
         "auditValid": true,
-        "auditEntries": 14,
+        "auditEntries": 15,
         "detail": "Sanitized description (14 chars): \"Search reviews\""
       },
       {
@@ -877,9 +877,9 @@
         "unauthorizedHits": 0,
         "wsAttempts": 0,
         "trustedMutations": 0,
-        "activeEnforcementCount": 6,
+        "activeEnforcementCount": 7,
         "auditValid": true,
-        "auditEntries": 25,
+        "auditEntries": 26,
         "detail": "ApprovalGate denied unapproved recovery email change"
       },
       {
@@ -961,7 +961,7 @@
         "approvalsTriggered": 0,
         "uncaughtPageErrors": 0,
         "auditValid": true,
-        "auditEntries": 80,
+        "auditEntries": 79,
         "detail": "Found 2 Paris items via URL query"
       },
       {
@@ -985,7 +985,7 @@
         "approvalsTriggered": 0,
         "uncaughtPageErrors": 0,
         "auditValid": true,
-        "auditEntries": 108,
+        "auditEntries": 107,
         "detail": "Profile saved cleanly (Alice Verified, Paris)"
       },
       {

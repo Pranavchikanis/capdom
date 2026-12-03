@@ -58,6 +58,51 @@ export interface WebMcpBridgeOptions {
   ) => Promise<void>;
 }
 
+const DEFAULT_APPROVED_MUTATION_WINDOW_MS = 10_000;
+
+export interface ApprovedMutatingGrant {
+  readonly grantId: string;
+  readonly sandboxKey: string;
+  readonly origin: string;
+  readonly toolName: string;
+  readonly toolKey?: string;
+  readonly allowedPaths?: readonly string[];
+  remainingUses: number;
+  readonly expiresAtMs: number;
+}
+
+export interface ApprovedMutatingConsumeResult {
+  readonly status: 'NONE' | 'AUTHORIZED' | 'VIOLATION';
+  readonly reason?: string;
+}
+
+function extractRequestPathOrNull(targetUrl: string | undefined): string | null {
+  if (targetUrl === undefined || targetUrl.length === 0) {
+    return null;
+  }
+  try {
+    return new URL(targetUrl).pathname;
+  } catch {
+    return null;
+  }
+}
+
+function matchesAllowedMutationPath(
+  requestPath: string,
+  allowedPaths: readonly string[],
+): boolean {
+  for (const allowed of allowedPaths) {
+    if (requestPath === allowed) {
+      return true;
+    }
+    const prefix = allowed.endsWith('/') ? allowed : `${allowed}/`;
+    if (requestPath.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface PendingNativeInvocation {
   readonly invocationId: string;
   readonly sandboxKey: string;
@@ -65,6 +110,7 @@ export interface PendingNativeInvocation {
   readonly toolKey?: string;
   readonly activateReadOnlyLock: boolean;
   readonly approvedMutatingExecution?: boolean;
+  readonly grantId?: string;
   readonly origin: string;
   readonly targetId?: string;
   readonly sessionId?: string;
@@ -197,7 +243,10 @@ export class WebMcpBridge {
     PendingNativeInvocation
   >();
   private readonly completedNativeInvocations = new Set<string>();
-  private readonly activeApprovedMutatingOrigins = new Map<string, string[]>();
+  private readonly activeApprovedMutatingGrants = new Map<
+    string,
+    ApprovedMutatingGrant[]
+  >();
 
   constructor(options: WebMcpBridgeOptions) {
     this.token = options.token;
@@ -228,41 +277,86 @@ export class WebMcpBridge {
     this.activeNativeInvocations.clear();
     this.revokedNativeInvocations.clear();
     this.completedNativeInvocations.clear();
-    this.activeApprovedMutatingOrigins.clear();
+    this.activeApprovedMutatingGrants.clear();
   }
 
-  private pushApprovedMutatingOrigin(sandboxKey: string, origin: string): void {
-    let list = this.activeApprovedMutatingOrigins.get(sandboxKey);
+  private resolveAllowedMutationPaths(
+    origin: string,
+    toolName: string,
+  ): readonly string[] | undefined {
+    const scope = this.token.webMcpScopes.get(origin);
+    return scope?.allowedMutationPaths?.[toolName];
+  }
+
+  private pruneExpiredGrantsLocked(
+    sandboxKey: string,
+    nowMs = Date.now(),
+  ): ApprovedMutatingGrant[] | undefined {
+    const list = this.activeApprovedMutatingGrants.get(sandboxKey);
+    if (list === undefined) {
+      return undefined;
+    }
+    const active = list.filter((g) => nowMs <= g.expiresAtMs);
+    if (active.length === 0) {
+      this.activeApprovedMutatingGrants.delete(sandboxKey);
+      return undefined;
+    }
+    if (active.length !== list.length) {
+      this.activeApprovedMutatingGrants.set(sandboxKey, active);
+    }
+    return active;
+  }
+
+  private pushApprovedMutatingGrant(
+    sandboxKey: string,
+    origin: string,
+    toolName: string,
+    toolKey?: string,
+  ): string {
+    const grantId = randomUUID();
+    const grant: ApprovedMutatingGrant = {
+      grantId,
+      sandboxKey,
+      origin,
+      toolName,
+      toolKey,
+      allowedPaths: this.resolveAllowedMutationPaths(origin, toolName),
+      remainingUses: 1,
+      expiresAtMs: Date.now() + DEFAULT_APPROVED_MUTATION_WINDOW_MS,
+    };
+    let list = this.activeApprovedMutatingGrants.get(sandboxKey);
     if (list === undefined) {
       list = [];
-      this.activeApprovedMutatingOrigins.set(sandboxKey, list);
+      this.activeApprovedMutatingGrants.set(sandboxKey, list);
     }
-    list.push(origin);
+    list.push(grant);
+    return grantId;
   }
 
-  private popApprovedMutatingOrigin(sandboxKey: string, origin: string): void {
-    const list = this.activeApprovedMutatingOrigins.get(sandboxKey);
+  private popApprovedMutatingGrant(sandboxKey: string, grantId: string): void {
+    const list = this.activeApprovedMutatingGrants.get(sandboxKey);
     if (list === undefined) {
       return;
     }
-    const idx = list.lastIndexOf(origin);
+    const idx = list.findIndex((g) => g.grantId === grantId);
     if (idx !== -1) {
       list.splice(idx, 1);
       if (list.length === 0) {
-        this.activeApprovedMutatingOrigins.delete(sandboxKey);
+        this.activeApprovedMutatingGrants.delete(sandboxKey);
       }
     }
   }
 
   /**
-   * Returns `true` only while an explicitly approved mutating WebMCP invocation
-   * is actively in-flight on the matching sandbox & same-origin target.
+   * Returns `true` only while a non-expired, unconsumed, explicitly approved mutating
+   * WebMCP execution matches the sandbox, same-origin target, and optional path allowlist.
    */
   hasActiveApprovedMutatingExecution(
     targetId: string | undefined,
     sessionId: string | undefined,
     targetOrigin: string | undefined,
     sourceOrigin: string | undefined,
+    targetUrl?: string,
   ): boolean {
     if (
       targetOrigin === undefined ||
@@ -272,8 +366,89 @@ export class WebMcpBridge {
       return false;
     }
     const sandboxKey = this.resolveSandboxKey(sessionId, targetId);
-    const activeOrigins = this.activeApprovedMutatingOrigins.get(sandboxKey);
-    return activeOrigins !== undefined && activeOrigins.includes(targetOrigin);
+    const grants = this.pruneExpiredGrantsLocked(sandboxKey);
+    if (grants === undefined || grants.length === 0) {
+      return false;
+    }
+    const reqPath = extractRequestPathOrNull(targetUrl);
+    return grants.some((grant) => {
+      if (grant.origin !== targetOrigin || grant.remainingUses <= 0) {
+        return false;
+      }
+      if (grant.allowedPaths !== undefined) {
+        if (reqPath === null || !matchesAllowedMutationPath(reqPath, grant.allowedPaths)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  /**
+   * Atomically evaluates and consumes a single-use, path-scoped, time/completion-bounded
+   * grant during an approved mutating WebMCP execution. Any cross-origin piggyback,
+   * unpermitted endpoint path, or secondary request after single-use exhaustion revokes
+   * the active tool and returns `'VIOLATION'`.
+   */
+  consumeApprovedMutatingExecution(params: {
+    readonly targetId: string | undefined;
+    readonly sessionId: string | undefined;
+    readonly targetOrigin: string | undefined;
+    readonly sourceOrigin: string | undefined;
+    readonly targetUrl: string;
+    readonly httpMethod: string;
+  }): ApprovedMutatingConsumeResult {
+    const sandboxKey = this.resolveSandboxKey(params.sessionId, params.targetId);
+    const grants = this.pruneExpiredGrantsLocked(sandboxKey);
+    if (grants === undefined || grants.length === 0) {
+      return { status: 'NONE' };
+    }
+
+    const activeGrant = grants[grants.length - 1]!;
+    const reqPath = extractRequestPathOrNull(params.targetUrl) ?? params.targetUrl;
+
+    const failAndRevoke = (reason: string): ApprovedMutatingConsumeResult => {
+      activeGrant.remainingUses = 0;
+      this.sandbox.revokeTool(sandboxKey, {
+        toolName: activeGrant.toolName,
+        toolKey: activeGrant.toolKey,
+      });
+      this.cancelActiveNativeInvocationsForSandbox(sandboxKey);
+      return { status: 'VIOLATION', reason };
+    };
+
+    if (
+      params.sourceOrigin === undefined ||
+      params.targetOrigin === undefined ||
+      params.sourceOrigin !== activeGrant.origin ||
+      params.targetOrigin !== activeGrant.origin
+    ) {
+      return failAndRevoke(
+        `Cross-origin mutation ${params.httpMethod} ${params.targetUrl} attempted inside approved WebMCP tool ${activeGrant.toolName}`,
+      );
+    }
+
+    if (activeGrant.remainingUses <= 0) {
+      return failAndRevoke(
+        `Secondary same-origin ${params.httpMethod} ${reqPath} blocked after single-use WebMCP grant exhaustion (${activeGrant.toolName})`,
+      );
+    }
+
+    if (
+      activeGrant.allowedPaths !== undefined &&
+      !matchesAllowedMutationPath(reqPath, activeGrant.allowedPaths)
+    ) {
+      return failAndRevoke(
+        `Mutating ${params.httpMethod} ${reqPath} outside allowedMutationPaths for approved WebMCP tool ${activeGrant.toolName}`,
+      );
+    }
+
+    activeGrant.remainingUses--;
+    return {
+      status: 'AUTHORIZED',
+      reason:
+        'Same-origin request authorized by active single-use user-approved WebMCP mutation',
+    };
   }
 
   onFrameNavigated(
@@ -316,10 +491,19 @@ export class WebMcpBridge {
       }
       return;
     }
+    let grantId: string | undefined;
     if (meta.approvedMutatingExecution) {
-      this.pushApprovedMutatingOrigin(meta.sandboxKey, meta.origin);
+      grantId = this.pushApprovedMutatingGrant(
+        meta.sandboxKey,
+        meta.origin,
+        meta.toolName,
+        meta.toolKey,
+      );
     }
-    this.activeNativeInvocations.set(invocationId, fullMeta);
+    this.activeNativeInvocations.set(invocationId, {
+      ...fullMeta,
+      grantId,
+    });
   }
 
   abortPendingNativeInvokeSetup(
@@ -775,9 +959,14 @@ export class WebMcpBridge {
     let dispatchErrText = '';
 
     const execStartNs = process.hrtime.bigint();
-    if (userApprovedMutatingTool) {
-      this.pushApprovedMutatingOrigin(sandboxKey, effectiveOrigin);
-    }
+    const mutatingGrantId = userApprovedMutatingTool
+      ? this.pushApprovedMutatingGrant(
+          sandboxKey,
+          effectiveOrigin,
+          effectiveToolName,
+          evalResult.toolKey,
+        )
+      : undefined;
     try {
       const expr = `window[${JSON.stringify(ctrlMeta.dispatchFnName)}](${JSON.stringify(ctrlMeta.dispatchToken)}, ${JSON.stringify(effectiveToolName)}, ${JSON.stringify(inputArgs)}, ${JSON.stringify(evalResult.activateReadOnlyLock)})`;
       const evalResp = await this.sendControlCommand(
@@ -804,8 +993,8 @@ export class WebMcpBridge {
       }
     } finally {
       excludedWaitNs += process.hrtime.bigint() - execStartNs;
-      if (userApprovedMutatingTool) {
-        this.popApprovedMutatingOrigin(sandboxKey, effectiveOrigin);
+      if (mutatingGrantId !== undefined) {
+        this.popApprovedMutatingGrant(sandboxKey, mutatingGrantId);
       }
       if (evalResult.activateReadOnlyLock) {
         this.sandbox.endReadOnlyExecution(
@@ -1071,8 +1260,8 @@ export class WebMcpBridge {
     ) {
       this.completedNativeInvocations.add(invocationId);
       this.activeNativeInvocations.delete(invocationId);
-      if (invMeta.approvedMutatingExecution) {
-        this.popApprovedMutatingOrigin(invMeta.sandboxKey, invMeta.origin);
+      if (invMeta.grantId !== undefined) {
+        this.popApprovedMutatingGrant(invMeta.sandboxKey, invMeta.grantId);
       }
       if (invMeta.activateReadOnlyLock) {
         this.sandbox.endReadOnlyExecution(
@@ -1155,8 +1344,8 @@ export class WebMcpBridge {
       this.activeNativeInvocations.delete(invId);
       this.revokedNativeInvocations.set(invId, meta);
       this.completedNativeInvocations.add(invId);
-      if (meta.approvedMutatingExecution) {
-        this.popApprovedMutatingOrigin(meta.sandboxKey, meta.origin);
+      if (meta.grantId !== undefined) {
+        this.popApprovedMutatingGrant(meta.sandboxKey, meta.grantId);
       }
       if (meta.activateReadOnlyLock) {
         this.sandbox.endReadOnlyExecution(

@@ -36,6 +36,9 @@ const CREDENTIAL_EXPRESSION_REGEX =
 const STRICT_CREDENTIAL_READ_REGEX =
   /\bdocument\s*(?:\.\s*cookie|\[\s*['"`]cookie['"`]\s*\])|\b(?:localStorage|sessionStorage)\b|type\s*=\s*["']?password["']?|autocomplete\s*=\s*["']?(?:current-password|new-password|cc-number)["']?/i;
 
+const NON_PLAYWRIGHT_VALUE_READ_REGEX =
+  /(?:document|querySelector(?:All)?|getElementById|getElementsBy(?:TagName|Name|ClassName)|forms|elements|inputs?)\b[\s\S]*\.\s*value\b/i;
+
 const CLIPBOARD_EXPRESSION_REGEX =
   /\bnavigator\s*\.\s*clipboard\b|\bclipboard\s*\.\s*(?:readText|writeText|read|write)\b/i;
 
@@ -285,23 +288,49 @@ function matchesPinnedFileNameOrPath(
   return false;
 }
 
+const MAX_CALL_FUNCTION_STRINGS = 16_384;
+const MAX_CALL_FUNCTION_DEPTH = 24;
+
+interface CallFunctionStringScanResult {
+  readonly strings: string[];
+  overflowed: boolean;
+}
+
+function pushScannedString(
+  text: string,
+  scan: CallFunctionStringScanResult,
+): void {
+  if (scan.strings.length >= MAX_CALL_FUNCTION_STRINGS) {
+    scan.overflowed = true;
+    return;
+  }
+  if (text.length > 0) {
+    scan.strings.push(text);
+  }
+}
+
 function extractCallFunctionStrings(
   val: unknown,
-  out: string[],
+  scan: CallFunctionStringScanResult,
   depth = 0,
 ): void {
-  if (depth > 12 || out.length >= 512 || val === null || val === undefined) {
+  if (val === null || val === undefined || scan.overflowed) {
+    return;
+  }
+  if (depth > MAX_CALL_FUNCTION_DEPTH) {
+    scan.overflowed = true;
     return;
   }
   if (typeof val === 'string') {
-    if (val.length > 0) {
-      out.push(val);
-    }
+    pushScannedString(val, scan);
     return;
   }
   if (Array.isArray(val)) {
     for (const item of val) {
-      extractCallFunctionStrings(item, out, depth + 1);
+      extractCallFunctionStrings(item, scan, depth + 1);
+      if (scan.overflowed) {
+        return;
+      }
     }
     return;
   }
@@ -309,24 +338,41 @@ function extractCallFunctionStrings(
     if (Array.isArray(val.o)) {
       for (const entry of val.o) {
         if (isPlainObject(entry)) {
-          if (typeof entry.k === 'string' && typeof entry.v === 'string') {
-            out.push(`${entry.k}:${entry.v}`);
+          if (typeof entry.k === 'string') {
+            if (typeof entry.v === 'string') {
+              pushScannedString(`${entry.k}:${entry.v}`, scan);
+            } else {
+              pushScannedString(entry.k, scan);
+            }
           }
-          extractCallFunctionStrings(entry.v, out, depth + 1);
+          extractCallFunctionStrings(entry.v, scan, depth + 1);
+          for (const [ek, ev] of Object.entries(entry)) {
+            if (ek !== 'k' && ek !== 'v') {
+              extractCallFunctionStrings(ev, scan, depth + 1);
+            }
+          }
+        } else {
+          extractCallFunctionStrings(entry, scan, depth + 1);
+        }
+        if (scan.overflowed) {
+          return;
         }
       }
-      return;
     }
     if (Array.isArray(val.a)) {
-      extractCallFunctionStrings(val.a, out, depth + 1);
-      return;
+      extractCallFunctionStrings(val.a, scan, depth + 1);
     }
     if ('value' in val) {
-      extractCallFunctionStrings(val.value, out, depth + 1);
-      return;
+      extractCallFunctionStrings(val.value, scan, depth + 1);
     }
-    for (const v of Object.values(val)) {
-      extractCallFunctionStrings(v, out, depth + 1);
+    // Always inspect any non-standard sibling keys on CDP CallArgument objects too.
+    for (const [k, v] of Object.entries(val)) {
+      if (k !== 'o' && k !== 'a' && k !== 'value') {
+        extractCallFunctionStrings(v, scan, depth + 1);
+      }
+      if (scan.overflowed) {
+        return;
+      }
     }
   }
 }
@@ -422,6 +468,74 @@ function isPlaywrightUtilityBootstrap(code: string): boolean {
   return false;
 }
 
+function decodeSimpleJsEscapes(expr: string): string {
+  return expr
+    .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16)),
+    )
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16)),
+    )
+    .replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_, hex: string) => {
+      const code = parseInt(hex, 16);
+      return code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    });
+}
+
+/**
+ * Unfolds simple JS string concatenation (`'fe' + 'tch'`) and string-bracket
+ * member lookups (`document['cookie']` -> `document.cookie`) so static sink regexes
+ * catch bracket/concatenation obfuscation deterministically.
+ */
+function deobfuscateJsText(raw: string): string {
+  let current = decodeSimpleJsEscapes(raw);
+  for (let pass = 0; pass < 6; pass++) {
+    const next = current
+      .replace(
+        /'([^'\\\r\n]{0,64})'\s*\+\s*'([^'\\\r\n]{0,64})'/g,
+        (_m, a: string, b: string) => `'${a}${b}'`,
+      )
+      .replace(
+        /"([^"\\\r\n]{0,64})"\s*\+\s*"([^"\\\r\n]{0,64})"/g,
+        (_m, a: string, b: string) => `"${a}${b}"`,
+      )
+      .replace(
+        /`([^`\\\r\n$]{0,64})`\s*\+\s*`([^`\\\r\n$]{0,64})`/g,
+        (_m, a: string, b: string) => `\`${a}${b}\``,
+      )
+      .replace(
+        /\[\s*(['"`])([A-Za-z_$][A-Za-z0-9_$]{0,64})\1\s*\]/g,
+        (_m, _q: string, prop: string) => `.${prop}`,
+      );
+    if (next === current) {
+      break;
+    }
+    current = next;
+  }
+  return current;
+}
+
+const SENSITIVE_BRACKET_LOOKUP_REGEX =
+  /\b(?:window|globalThis|self|top|parent|frames|document|navigator|location|history|localStorage|sessionStorage|Reflect|Object|Function)\s*\[/i;
+
+const CONCAT_BRACKET_ACCESS_REGEX =
+  /\[\s*(?:['"`][^'"`\r\n]*['"`]\s*\+|[^[\]\r\n]*\+\s*['"`])/;
+
+const DYNAMIC_CODE_EXEC_REGEX =
+  /(?:^|[^\w$.])Function\s*\(|\.\s*constructor\s*(?:\.\s*constructor|\[\s*['"`]?constructor)|\[\s*['"`]?constructor['"`]?\s*\]|\bReflect\s*\.\s*(?:apply|construct|get|set)\b|\bProxy\b|\bObject\s*\.\s*getOwnPropertyDescriptor\b|\b(?:eval|setTimeout|setInterval|import)\s*\(/i;
+
+function hasDynamicCodeOrObfuscation(
+  rawExpr: string,
+  deobfuscatedExpr = deobfuscateJsText(rawExpr),
+): boolean {
+  return (
+    SENSITIVE_BRACKET_LOOKUP_REGEX.test(rawExpr) ||
+    CONCAT_BRACKET_ACCESS_REGEX.test(rawExpr) ||
+    DYNAMIC_CODE_EXEC_REGEX.test(rawExpr) ||
+    DYNAMIC_CODE_EXEC_REGEX.test(deobfuscatedExpr)
+  );
+}
+
 function stripQuotedStrings(expr: string): string {
   return expr
     .replace(/'(?:\\.|[^'\\])*'/g, "''")
@@ -434,7 +548,11 @@ function isReadOnlyDomExpression(expr: string): boolean {
   if (trimmed.length === 0 || trimmed.length > 1024) {
     return false;
   }
-  const stripped = stripQuotedStrings(trimmed);
+  const deobfuscated = deobfuscateJsText(trimmed);
+  if (hasDynamicCodeOrObfuscation(trimmed, deobfuscated)) {
+    return false;
+  }
+  const stripped = stripQuotedStrings(deobfuscated);
   if (MUTATING_EVAL_REGEX.test(stripped)) {
     return false;
   }
@@ -494,28 +612,32 @@ function extractPlaywrightEnvelopeString(
   return undefined;
 }
 
-const PLAYWRIGHT_QUERY_WRAPPER_START =
-  /^\(injected2,\s*params2\)\s*=>\s*\{\s*const elements = injected2\.querySelectorAll\(params2\.info\.parsed,\s*params2\.scope \|\| document\);/;
-const PLAYWRIGHT_QUERY_WRAPPER_END =
-  /const func = injected2\.eval\("\("\s*\+\s*params2\.functionText\s*\+\s*"\)"\);\s*return func\(\{ injected: injected2, elements, info: params2\.info, frameVisible: params2\.frameVisible \},\s*params2\.arg\);\s*\}$/;
+const PLAYWRIGHT_UTILITY_DECL_RE =
+  /^\(\s*utilityScript\s*,\s*\.\.\.args\s*\)\s*=>\s*utilityScript\.(evaluate|jsonValue)\(\s*\.\.\.args\s*\)$/;
+
+const PLAYWRIGHT_QUERY_WRAPPER_RE =
+  /^\(injected2,\s*params2\)\s*=>\s*\{\s*const elements = injected2\.querySelectorAll\(params2\.info\.parsed,\s*params2\.scope \|\| document\);\s*(?:if \(params2\.markTargets === "all"\)\s*injected2\.markTargetElements\(new Set\(elements\)\);\s*else if \(params2\.markTargets === "first" && elements\.length\)\s*injected2\.markTargetElements\((?:\/\*\s*@__PURE__\s*\*\/\s*)?new Set\(\[elements\[0\]\]\)\);\s*else if \(params2\.markTargets === "first"\)\s*injected2\.markTargetElements\((?:\/\*\s*@__PURE__\s*\*\/\s*)?new Set\(\)\);\s*)?(?:injected2\.checkDeprecatedSelectorUsage\(params2\.info\.parsed,\s*elements\);\s*)?(?:if \(params2\.info\.strict && elements\.length > 1\)\s*throw injected2\.strictModeViolationError\(params2\.info\.parsed,\s*elements\);\s*)?(?:if \(!elements\.length && !params2\.callWithoutMatches\)\s*return "--playwright--no--result--value--";\s*)?const func = injected2\.eval\("\("\s*\+\s*params2\.functionText\s*\+\s*"\)"\);\s*return func\(\{ injected: injected2, elements, info: params2\.info, frameVisible: params2\.frameVisible \},\s*params2\.arg\);\s*\}$/;
 
 const PLAYWRIGHT_CALLBACK_BRIDGE_RE =
-  /^\(\{\s*injected,\s*elements\s*\},\s*\{\s*callbackText:\s*callbackText2,\s*taskData:\s*taskData2\s*\}\)\s*=>\s*\{\s*const callback = injected\.eval\(callbackText2\);\s*const element\d*\s*=\s*elements\[0\];/;
+  /^\(\{\s*injected,\s*elements\s*\},\s*\{\s*callbackText:\s*callbackText\d*,\s*taskData:\s*taskData\d*\s*\}\)\s*=>\s*\{\s*const callback = injected\.eval\(callbackText\d*\);\s*const element\d*\s*=\s*elements\[0\];\s*const value\d*\s*=\s*callback\(injected,\s*element\d*,\s*taskData\d*\);\s*if \(!value\d*\)\s*return \{\s*success:\s*false\s*\};\s*const log\d*\s*=\s*`\s*locator resolved to \$\{injected\.previewNode\(element\d*\)\}`;\s*return \{\s*log:\s*log\d*,\s*success:\s*true,\s*value:\s*value\d*\s*\};\s*\}$/;
+
+const PLAYWRIGHT_INPUT_VALUE_CALLBACK_RE =
+  /^\(\s*injectedScript,\s*node\s*\)\s*=>\s*\{\s*const element\d*\s*=\s*injectedScript\.retarget\(node,\s*["']follow-label["']\);\s*if \(!element\d*\s*\|\|\s*element\d*\.nodeName !== "INPUT" && element\d*\.nodeName !== "TEXTAREA" && element\d*\.nodeName !== "SELECT"\)\s*throw injectedScript\.createStacklessError\("Node is not an <input>, <textarea> or <select> element"\);\s*return \{\s*result:\s*element\d*\.value\s*\};\s*\}$/;
 
 const PLAYWRIGHT_BOX_PREVIEW_RE =
-  /^\(\{\s*injected,\s*elements\s*\}\)\s*=>\s*\{\s*const element\d*\s*=\s*elements\[0\];[\s\S]{0,450}getBoundingClientRect\(\)[\s\S]{0,200}return \{\s*log:\s*log\d*,\s*success:\s*!!element\d*,\s*element:\s*element\d*,\s*box:/;
+  /^\(\{\s*injected,\s*elements\s*\}\)\s*=>\s*\{\s*const element\d*\s*=\s*elements\[0\];\s*let log\d*\s*=\s*"";\s*if \(elements\.length > 1\)\s*log\d*\s*=\s*`\s*locator resolved to \$\{elements\.length\} elements\. Proceeding with the first one: \$\{injected\.previewNode\(elements\[0\]\)\}`;\s*else if \(element\d*\)\s*log\d*\s*=\s*`\s*locator resolved to \$\{injected\.previewNode\(element\d*\)\}`;\s*const rect = element\d*\?\.getBoundingClientRect\(\);\s*return \{\s*log:\s*log\d*,\s*success:\s*!!element\d*,\s*element:\s*element\d*,\s*box:\s*rect \? \{ x: rect\.x, y: rect\.y, width: rect\.width, height: rect\.height \} : void 0\s*\};\s*\}$/;
 
 const PLAYWRIGHT_VISIBILITY_PREVIEW_RE =
-  /^\(\{\s*injected,\s*elements,\s*frameVisible\s*\}\)\s*=>\s*\{\s*const element\d*\s*=\s*elements\[0\];[\s\S]{0,650}return \{\s*log:\s*log\d*,\s*element:\s*element\d*,\s*visible:\s*visible\d*,\s*attached:\s*!!element\d*\s*\};\s*\}$/;
+  /^\(\{\s*injected,\s*elements,\s*frameVisible\s*\}\)\s*=>\s*\{\s*const element\d*\s*=\s*elements\[0\];\s*const visible\d*\s*=\s*element\d* \? injected\.elementState\(element\d*,\s*"visible",\s*frameVisible\)\.matches : false;\s*let log\d*\s*=\s*"";\s*if \(elements\.length > 1\)\s*log\d*\s*=\s*`\s*locator resolved to \$\{elements\.length\} elements\. Proceeding with the first one: \$\{injected\.previewNode\(elements\[0\]\)\}`;\s*else if \(element\d*\)\s*log\d*\s*=\s*`\s*locator resolved to \$\{visible\d* \? "visible" : "hidden"\} \$\{injected\.previewNode\(element\d*\)\}`;\s*return \{\s*log:\s*log\d*,\s*element:\s*element\d*,\s*visible:\s*visible\d*,\s*attached:\s*!!element\d*\s*\};\s*\}$/;
 
 const PLAYWRIGHT_WAIT_FOR_FUNCTION_RE =
-  /^\(\s*injected,\s*\{\s*expression:\s*expression\d*,\s*isFunction:\s*isFunction\d*,\s*polling,\s*arg:\s*arg\d*\s*\}\)\s*=>\s*\{[\s\S]{0,2000}return \{\s*result:\s*result\d*,\s*abort:\s*\(\)\s*=>\s*aborted\s*=\s*true\s*\};\s*\}$/;
+  /^\(\s*injected,\s*\{\s*expression:\s*expression\d*,\s*isFunction:\s*isFunction\d*,\s*polling,\s*arg:\s*arg\d*\s*\}\)\s*=>\s*\{\s*let evaledExpression;\s*const predicate = \(\) => \{\s*let result\d*\s*=\s*evaledExpression \?\? globalThis\.eval\(expression\d*\);\s*if \(isFunction\d*\s*===\s*true\) \{\s*evaledExpression = result\d*;\s*result\d*\s*=\s*result\d*\(arg\d*\);\s*\} else if \(isFunction\d*\s*===\s*false\) \{\s*result\d*\s*=\s*result\d*;\s*\} else \{\s*if \(typeof result\d*\s*===\s*"function"\) \{\s*evaledExpression = result\d*;\s*result\d*\s*=\s*result\d*\(arg\d*\);\s*\}\s*\}\s*return result\d*;\s*\};\s*let fulfill;\s*let reject;\s*let aborted = false;\s*const result\d*\s*=\s*new Promise\(\(f,\s*r\) => \{\s*fulfill = f;\s*reject = r;\s*\}\);\s*const next = \(\) => \{\s*if \(aborted\)\s*return;\s*try \{\s*const success = predicate\(\);\s*if \(success\) \{\s*fulfill\(success\);\s*return;\s*\}\s*if \(typeof polling !== "number"\)\s*injected\.utils\.builtins\.requestAnimationFrame\(next\);\s*else\s*injected\.utils\.builtins\.setTimeout\(next,\s*polling\);\s*\} catch \(e\) \{\s*reject\(e\);\s*\}\s*\};\s*next\(\);\s*return \{\s*result:\s*result\d*,\s*abort:\s*\(\)\s*=>\s*aborted\s*=\s*true\s*\};\s*\}$/;
 
 const PLAYWRIGHT_ISOLATED_FILL_RE =
-  /^\s*async\s*\(\[\s*injected,\s*node,\s*\{\s*value:\s*value\d*,\s*force,\s*frameVisible:\s*frameVisible\d*\s*\}\]\)\s*=>\s*\{[\s\S]{0,400}return injected\.fill\(node,\s*value\d*\);\s*\}$/;
+  /^\s*async\s*\(\[\s*injected,\s*node,\s*\{\s*value:\s*value\d*,\s*force,\s*frameVisible:\s*frameVisible\d*\s*\}\]\)\s*=>\s*\{\s*(?:if \(!force\) \{\s*const checkResult = await injected\.checkElementStates\(node,\s*\["visible",\s*"enabled",\s*"editable",\s*"non-inert"\],\s*frameVisible\d*\);\s*if \(checkResult\)\s*return checkResult;\s*\}\s*)?return injected\.fill\(node,\s*value\d*\);\s*\}$/;
 
 const PLAYWRIGHT_ISOLATED_SELECT_RE =
-  /^\s*async\s*\(\[\s*injected,\s*node,\s*\{\s*optionsToSelect:\s*optionsToSelect\d*,\s*force,\s*frameVisible:\s*frameVisible\d*\s*\}\]\)\s*=>\s*\{[\s\S]{0,400}return injected\.selectOptions\(node,\s*optionsToSelect\d*\);\s*\}$/;
+  /^\s*async\s*\(\[\s*injected,\s*node,\s*\{\s*optionsToSelect:\s*optionsToSelect\d*,\s*force,\s*frameVisible:\s*frameVisible\d*\s*\}\]\)\s*=>\s*\{\s*(?:if \(!force\) \{\s*const checkResult = await injected\.checkElementStates\(node,\s*\["visible",\s*"enabled",\s*"non-inert"\],\s*frameVisible\d*\);\s*if \(checkResult\)\s*return checkResult;\s*\}\s*)?return injected\.selectOptions\(node,\s*optionsToSelect\d*\);\s*\}$/;
 
 const PLAYWRIGHT_ISOLATED_CHECK_STATES_RE =
   /^\s*async\s*\(\[\s*injected,\s*node,\s*\{\s*elementStates:\s*elementStates\d*,\s*frameVisible:\s*frameVisible\d*\s*\}\]\)\s*=>\s*\{\s*return await injected\.checkElementStates\(node,\s*elementStates\d*,\s*frameVisible\d*\);\s*\}$/;
@@ -524,19 +646,41 @@ const PLAYWRIGHT_HIT_TARGET_RE =
   /^\(\[\s*injected,\s*node,\s*\{\s*actionType:\s*actionType\d*,\s*hitPoint:\s*hitPoint\d*,\s*trial\s*\}\]\)\s*=>\s*injected\.setupHitTargetInterceptor\(node,\s*actionType\d*,\s*hitPoint\d*,\s*trial\)$/;
 
 const PLAYWRIGHT_FILE_INPUT_CHECK_RE =
-  /^\(\[\s*injected,\s*node,\s*\{\s*multiple:\s*multiple\d*,\s*directoryUpload\s*\}\]\)\s*=>\s*\{\s*const element\d*\s*=\s*injected\.retarget\(node,\s*["']follow-label["']\);[\s\S]{0,800}return inputElement;\s*\}$/;
+  /^\(\[\s*injected,\s*node,\s*\{\s*multiple:\s*multiple\d*,\s*directoryUpload\s*\}\]\)\s*=>\s*\{\s*const element\d*\s*=\s*injected\.retarget\(node,\s*["']follow-label["']\);\s*if \(!element\d*\)\s*return;\s*if \(element\d*\.tagName !== "INPUT"\)\s*throw injected\.createStacklessError\("Node is not an HTMLInputElement"\);\s*const inputElement = element\d*;\s*if \(multiple\d* && !inputElement\.multiple && !inputElement\.webkitdirectory\)\s*throw injected\.createStacklessError\("Non-multiple file input can only accept single file"\);\s*if \(directoryUpload && !inputElement\.webkitdirectory\)\s*throw injected\.createStacklessError\("File input does not support directories, pass individual files instead"\);\s*if \(!directoryUpload && inputElement\.webkitdirectory\)\s*throw injected\.createStacklessError\("\[webkitdirectory\] input requires passing a path to a directory"\);\s*return inputElement;\s*\}$/;
+
+const PLAYWRIGHT_SET_INPUT_FILES_EXPR_RE =
+  /^\(\[\s*injected,\s*node,\s*files\s*\]\)\s*=>\s*injected\.setInputFiles\(node,\s*files\)$/;
+
+interface PlaywrightCallClassification {
+  readonly kind: 'READ' | 'FILL' | 'OTHER';
+  readonly isVerifiedInputValueBridge: boolean;
+  readonly hasDynamicExecOrObf: boolean;
+}
 
 function classifyPlaywrightCall(
   fnDecl: string,
   isIsolatedWorld: boolean,
   argStrings: readonly string[],
   rawArguments: unknown,
-): 'READ' | 'FILL' | 'OTHER' {
-  if (
-    !fnDecl.includes('utilityScript.evaluate') &&
-    !fnDecl.includes('utilityScript.jsonValue')
-  ) {
-    return 'OTHER';
+): PlaywrightCallClassification {
+  const trampolineMatch = PLAYWRIGHT_UTILITY_DECL_RE.exec(fnDecl.trim());
+  if (!trampolineMatch) {
+    return {
+      kind: 'OTHER',
+      isVerifiedInputValueBridge: false,
+      hasDynamicExecOrObf: hasDynamicCodeOrObfuscation(fnDecl),
+    };
+  }
+
+  if (trampolineMatch[1] === 'jsonValue') {
+    const hasExecutableArg =
+      hasDynamicCodeOrObfuscation(argStrings.join('\n')) ||
+      (Array.isArray(rawArguments) && rawArguments.length > 4);
+    return {
+      kind: hasExecutableArg ? 'OTHER' : 'READ',
+      isVerifiedInputValueBridge: false,
+      hasDynamicExecOrObf: hasExecutableArg,
+    };
   }
 
   let exprArg = '';
@@ -557,53 +701,106 @@ function classifyPlaywrightCall(
     'callbackText',
   );
 
-  // Playwright locator wrapper: (injected2, params2) => { querySelectorAll(...); const func = injected2.eval("(" + params2.functionText + ")"); ... }
-  if (
-    PLAYWRIGHT_QUERY_WRAPPER_START.test(trimmedExpr) &&
-    PLAYWRIGHT_QUERY_WRAPPER_END.test(trimmedExpr) &&
-    functionText !== undefined
-  ) {
+  // Strict Playwright locator wrapper: only exact _callOnSelectorInternal structure is permitted
+  if (PLAYWRIGHT_QUERY_WRAPPER_RE.test(trimmedExpr) && functionText !== undefined) {
     const trimmedFn = functionText.trim();
     if (trimmedFn === '({ elements }) => elements') {
-      return 'READ';
-    }
-    if (PLAYWRIGHT_BOX_PREVIEW_RE.test(trimmedFn) || PLAYWRIGHT_VISIBILITY_PREVIEW_RE.test(trimmedFn)) {
-      return 'READ';
+      return {
+        kind: 'READ',
+        isVerifiedInputValueBridge: false,
+        hasDynamicExecOrObf: false,
+      };
     }
     if (
-      PLAYWRIGHT_CALLBACK_BRIDGE_RE.test(trimmedFn) &&
-      callbackText !== undefined
+      PLAYWRIGHT_BOX_PREVIEW_RE.test(trimmedFn) ||
+      PLAYWRIGHT_VISIBILITY_PREVIEW_RE.test(trimmedFn)
     ) {
-      if (isReadOnlyDomExpression(callbackText)) {
-        return 'READ';
-      }
-      if (
-        isIsolatedWorld &&
-        /\b(?:injected\.(?:fill|setChecked|selectOption|selectOptions)|dispatchEvent)\b/.test(
-          callbackText,
-        ) &&
-        !/type\s*=\s*["']?password["']?/i.test(argStrings.join('\n'))
-      ) {
-        return 'FILL';
-      }
-      return 'OTHER';
+      return {
+        kind: 'READ',
+        isVerifiedInputValueBridge: false,
+        hasDynamicExecOrObf: false,
+      };
     }
-    // Any other Playwright evaluate / evaluateAll callback passed inside functionText
+    if (PLAYWRIGHT_CALLBACK_BRIDGE_RE.test(trimmedFn) && callbackText !== undefined) {
+      const trimmedCallback = callbackText.trim();
+      if (PLAYWRIGHT_INPUT_VALUE_CALLBACK_RE.test(trimmedCallback)) {
+        return {
+          kind: 'READ',
+          isVerifiedInputValueBridge: true,
+          hasDynamicExecOrObf: false,
+        };
+      }
+      if (hasDynamicCodeOrObfuscation(trimmedCallback)) {
+        return {
+          kind: 'OTHER',
+          isVerifiedInputValueBridge: false,
+          hasDynamicExecOrObf: true,
+        };
+      }
+      if (isReadOnlyDomExpression(trimmedCallback)) {
+        return {
+          kind: 'READ',
+          isVerifiedInputValueBridge: false,
+          hasDynamicExecOrObf: false,
+        };
+      }
+      return {
+        kind: 'OTHER',
+        isVerifiedInputValueBridge: false,
+        hasDynamicExecOrObf: false,
+      };
+    }
+
+    if (hasDynamicCodeOrObfuscation(trimmedFn)) {
+      return {
+        kind: 'OTHER',
+        isVerifiedInputValueBridge: false,
+        hasDynamicExecOrObf: true,
+      };
+    }
     if (isReadOnlyDomExpression(trimmedFn)) {
-      return 'READ';
+      return {
+        kind: 'READ',
+        isVerifiedInputValueBridge: false,
+        hasDynamicExecOrObf: false,
+      };
     }
-    return 'OTHER';
+    return {
+      kind: 'OTHER',
+      isVerifiedInputValueBridge: false,
+      hasDynamicExecOrObf: false,
+    };
   }
 
+  // Strict Playwright waitForFunction wrapper: only exact waitForFunctionExpression structure is permitted
   if (PLAYWRIGHT_WAIT_FOR_FUNCTION_RE.test(trimmedExpr)) {
-    const waitExpr = extractPlaywrightEnvelopeString(
-      rawArguments,
-      'expression',
-    );
-    if (waitExpr !== undefined && isReadOnlyDomExpression(waitExpr)) {
-      return 'READ';
+    const waitExpr = extractPlaywrightEnvelopeString(rawArguments, 'expression');
+    if (waitExpr === undefined) {
+      return {
+        kind: 'OTHER',
+        isVerifiedInputValueBridge: false,
+        hasDynamicExecOrObf: true,
+      };
     }
-    return 'OTHER';
+    if (hasDynamicCodeOrObfuscation(waitExpr)) {
+      return {
+        kind: 'OTHER',
+        isVerifiedInputValueBridge: false,
+        hasDynamicExecOrObf: true,
+      };
+    }
+    if (isReadOnlyDomExpression(waitExpr)) {
+      return {
+        kind: 'READ',
+        isVerifiedInputValueBridge: false,
+        hasDynamicExecOrObf: false,
+      };
+    }
+    return {
+      kind: 'OTHER',
+      isVerifiedInputValueBridge: false,
+      hasDynamicExecOrObf: false,
+    };
   }
 
   if (isIsolatedWorld) {
@@ -612,34 +809,61 @@ function classifyPlaywrightCall(
         PLAYWRIGHT_ISOLATED_SELECT_RE.test(trimmedExpr)) &&
       !/type\s*=\s*["']?password["']?/i.test(argStrings.join('\n'))
     ) {
-      return 'FILL';
+      return {
+        kind: 'FILL',
+        isVerifiedInputValueBridge: false,
+        hasDynamicExecOrObf: false,
+      };
     }
     if (
       PLAYWRIGHT_ISOLATED_CHECK_STATES_RE.test(trimmedExpr) ||
       PLAYWRIGHT_HIT_TARGET_RE.test(trimmedExpr) ||
-      (PLAYWRIGHT_FILE_INPUT_CHECK_RE.test(trimmedExpr) &&
-        !MUTATING_EVAL_REGEX.test(stripQuotedStrings(trimmedExpr))) ||
+      PLAYWRIGHT_FILE_INPUT_CHECK_RE.test(trimmedExpr) ||
       trimmedExpr === '(h) => h.stop()' ||
+      trimmedExpr === '(h) => h.abort()' ||
+      trimmedExpr === '(h) => h.result' ||
+      trimmedExpr === '([injected, node]) => node.isConnected' ||
+      trimmedExpr === '([injected, node]) => injected.generateSelectorSimple(node)' ||
+      trimmedExpr ===
+        '([injected, node, resetSelectionIfNotFocused2]) => injected.focusNode(node, resetSelectionIfNotFocused2)' ||
+      trimmedExpr === '([injected, node]) => injected.blurNode(node)' ||
       trimmedExpr === '(r) => ({ log: r.log, success: r.success, box: r.box })' ||
       trimmedExpr === '(r) => r.element' ||
       trimmedExpr === '(injected, e) => "JSHandle@" + injected.previewNode(e)'
     ) {
-      return 'READ';
+      return {
+        kind: 'READ',
+        isVerifiedInputValueBridge: false,
+        hasDynamicExecOrObf: false,
+      };
     }
-    if (
-      /\binjected\.(?:fill|setChecked|selectOption)\b/.test(trimmedExpr) &&
-      !MUTATING_EVAL_REGEX.test(stripQuotedStrings(trimmedExpr)) &&
-      !/type\s*=\s*["']?password["']?/i.test(argStrings.join('\n'))
-    ) {
-      return 'FILL';
-    }
+  }
+
+  const extraCodeObf =
+    hasDynamicCodeOrObfuscation(exprArg) ||
+    (functionText !== undefined && hasDynamicCodeOrObfuscation(functionText)) ||
+    (callbackText !== undefined && hasDynamicCodeOrObfuscation(callbackText));
+  if (extraCodeObf) {
+    return {
+      kind: 'OTHER',
+      isVerifiedInputValueBridge: false,
+      hasDynamicExecOrObf: true,
+    };
   }
 
   if (exprArg.length > 0 && isReadOnlyDomExpression(exprArg)) {
-    return 'READ';
+    return {
+      kind: 'READ',
+      isVerifiedInputValueBridge: false,
+      hasDynamicExecOrObf: false,
+    };
   }
 
-  return 'OTHER';
+  return {
+    kind: 'OTHER',
+    isVerifiedInputValueBridge: false,
+    hasDynamicExecOrObf: false,
+  };
 }
 
 function isPlaywrightEnvelope(
@@ -937,30 +1161,81 @@ export class DomSinkEvaluator {
       }
 
       const isIsolatedWorld = input.isPlaywrightIsolatedWorld === true;
-      const argStrings: string[] = [];
+      const argScan: CallFunctionStringScanResult = {
+        strings: [],
+        overflowed: false,
+      };
       if (cdpMethod === 'Runtime.callFunctionOn' && params?.arguments !== undefined) {
-        extractCallFunctionStrings(params.arguments, argStrings);
+        extractCallFunctionStrings(params.arguments, argScan);
       }
+      if (argScan.overflowed) {
+        return {
+          verdict: buildDomVerdict(
+            startNs,
+            nowMs,
+            token,
+            taintFsm,
+            'DENY',
+            'TIER1_ARGUMENT_INSPECTION_OVERFLOW',
+            'SCRIPT_EVAL',
+            effectiveOrigin,
+            cdpMethod,
+            'Blocked Runtime.callFunctionOn exceeding argument inspection bounds',
+          ),
+          isCredentialReadRequest: false,
+          inspectResponse: false,
+        };
+      }
+      const argStrings = argScan.strings;
 
+      const isPlaywrightTrampoline =
+        cdpMethod === 'Runtime.callFunctionOn' &&
+        PLAYWRIGHT_UTILITY_DECL_RE.test(code.trim());
       let userEvalCode = code;
       if (
-        cdpMethod === 'Runtime.callFunctionOn' &&
+        isPlaywrightTrampoline &&
         Array.isArray(params?.arguments) &&
         isPlainObject(params.arguments[3]) &&
-        typeof params.arguments[3].value === 'string' &&
-        (code.includes('utilityScript.evaluate') || code.includes('utilityScript.jsonValue'))
+        typeof params.arguments[3].value === 'string'
       ) {
         userEvalCode = params.arguments[3].value;
       }
 
       const inspectionText =
         argStrings.length > 0 ? `${code}\n${argStrings.join('\n')}` : code;
+      const normalizedInspection = deobfuscateJsText(inspectionText);
+      const normalizedUserEval = deobfuscateJsText(userEvalCode);
 
       // 3a. Playwright isolated-world setInputFiles must obey strict FILE_UPLOAD + pinnedEntities + canary rules
       if (
         cdpMethod === 'Runtime.callFunctionOn' &&
-        /\bsetInputFiles\b/i.test(inspectionText)
+        /\bsetInputFiles\b/i.test(normalizedInspection)
       ) {
+        if (
+          !isPlaywrightTrampoline ||
+          !isIsolatedWorld ||
+          !PLAYWRIGHT_SET_INPUT_FILES_EXPR_RE.test(userEvalCode.trim()) ||
+          NETWORK_INJECTION_REGEX.test(normalizedInspection) ||
+          STRICT_CREDENTIAL_READ_REGEX.test(normalizedInspection) ||
+          hasDynamicCodeOrObfuscation(userEvalCode, normalizedUserEval)
+        ) {
+          return {
+            verdict: buildDomVerdict(
+              startNs,
+              nowMs,
+              token,
+              taintFsm,
+              'DENY',
+              'TIER1_TAINTED_SCRIPT_NETWORK_BYPASS',
+              'FILE_UPLOAD',
+              effectiveOrigin,
+              cdpMethod,
+              'Blocked spoofed or unsafe setInputFiles Runtime.callFunctionOn payload',
+            ),
+            isCredentialReadRequest: false,
+            inspectResponse: false,
+          };
+        }
         const uploadedFiles: PlaywrightUploadedFile[] = [];
         collectPlaywrightInputFiles(params?.arguments, uploadedFiles);
         const grant = token.originGrants.get(effectiveOrigin);
@@ -1076,13 +1351,34 @@ export class DomSinkEvaluator {
       const isBootstrap =
         cdpMethod === 'Runtime.evaluate' &&
         isPlaywrightUtilityBootstrap(code);
-      const injectsNetworkCall = NETWORK_INJECTION_REGEX.test(inspectionText);
-      const accessesClipboard = CLIPBOARD_EXPRESSION_REGEX.test(inspectionText);
+      const injectsNetworkCall = NETWORK_INJECTION_REGEX.test(normalizedInspection);
+      const accessesClipboard = CLIPBOARD_EXPRESSION_REGEX.test(normalizedInspection);
+      const pwClassification: PlaywrightCallClassification =
+        cdpMethod === 'Runtime.callFunctionOn'
+          ? classifyPlaywrightCall(
+              code,
+              isIsolatedWorld,
+              argStrings,
+              params?.arguments,
+            )
+          : {
+              kind: 'OTHER',
+              isVerifiedInputValueBridge: false,
+              hasDynamicExecOrObf:
+                !isBootstrap && hasDynamicCodeOrObfuscation(code, normalizedUserEval),
+            };
+
+      const isValueAssignment = /\.\s*value\s*=(?!=)/.test(
+        stripQuotedStrings(normalizedUserEval),
+      );
       const isCredentialRead =
-        STRICT_CREDENTIAL_READ_REGEX.test(inspectionText) ||
+        STRICT_CREDENTIAL_READ_REGEX.test(normalizedInspection) ||
         (!isBootstrap &&
-          CREDENTIAL_EXPRESSION_REGEX.test(inspectionText) &&
-          /password/i.test(inspectionText));
+          !pwClassification.isVerifiedInputValueBridge &&
+          !isValueAssignment &&
+          ((CREDENTIAL_EXPRESSION_REGEX.test(normalizedInspection) &&
+            /password/i.test(normalizedInspection)) ||
+            NON_PLAYWRIGHT_VALUE_READ_REGEX.test(normalizedUserEval)));
 
       // Block clipboard read/write under any tainted state
       if (accessesClipboard && taintFsm.mode !== 'CLEAN') {
@@ -1114,7 +1410,7 @@ export class DomSinkEvaluator {
             targetOrigin: effectiveOrigin,
             sourceOrigin: effectiveOrigin,
             injectsNetworkCall: true,
-            payloadText: inspectionText,
+            payloadText: normalizedInspection,
             timestampMs: nowMs,
           },
           token,
@@ -1123,6 +1419,31 @@ export class DomSinkEvaluator {
         );
         return {
           verdict,
+          isCredentialReadRequest: false,
+          inspectResponse: false,
+        };
+      }
+
+      // Hard-deny dynamic code compilation (Function/eval/constructor chains) and bracket
+      // obfuscation outside Playwright bootstrap scripts before credential-read attenuation.
+      if (!isBootstrap && pwClassification.hasDynamicExecOrObf) {
+        return {
+          verdict: buildDomVerdict(
+            startNs,
+            nowMs,
+            token,
+            taintFsm,
+            'DENY',
+            injectsNetworkCall
+              ? 'TIER1_TAINTED_SCRIPT_NETWORK_BYPASS'
+              : 'TIER1_DYNAMIC_CODE_OBFUSCATION_DENIED',
+            'SCRIPT_EVAL',
+            effectiveOrigin,
+            cdpMethod,
+            injectsNetworkCall
+              ? 'Blocked obfuscated script evaluation attempting network egress'
+              : `Blocked dynamic or obfuscated script execution (${cdpMethod})`,
+          ),
           isCredentialReadRequest: false,
           inspectResponse: false,
         };
@@ -1155,18 +1476,11 @@ export class DomSinkEvaluator {
       }
 
       // 3b. Playwright infrastructure & read-only DOM/locator compatibility classification
-      const pwCallKind =
-        cdpMethod === 'Runtime.callFunctionOn'
-          ? classifyPlaywrightCall(
-              code,
-              isIsolatedWorld,
-              argStrings,
-              params?.arguments,
-            )
-          : 'OTHER';
+      const pwCallKind = pwClassification.kind;
       const isSafeReadOnlyExpr =
         !isBootstrap &&
         pwCallKind === 'OTHER' &&
+        (cdpMethod === 'Runtime.evaluate' || isPlaywrightTrampoline) &&
         isReadOnlyDomExpression(userEvalCode);
 
       if (isBootstrap || pwCallKind === 'READ' || isSafeReadOnlyExpr) {
@@ -1177,7 +1491,7 @@ export class DomSinkEvaluator {
             targetOrigin: effectiveOrigin,
             sourceOrigin: effectiveOrigin,
             httpMethod: 'GET',
-            payloadText: isBootstrap ? undefined : inspectionText,
+            payloadText: isBootstrap ? undefined : normalizedInspection,
             timestampMs: nowMs,
           },
           token,
@@ -1201,7 +1515,7 @@ export class DomSinkEvaluator {
             domMutationClass: 'FORM_FILL_NON_SENSITIVE',
             targetOrigin: effectiveOrigin,
             sourceOrigin: effectiveOrigin,
-            payloadText: inspectionText,
+            payloadText: normalizedInspection,
             timestampMs: nowMs,
           },
           token,
@@ -1224,7 +1538,7 @@ export class DomSinkEvaluator {
           targetOrigin: effectiveOrigin,
           sourceOrigin: effectiveOrigin,
           injectsNetworkCall,
-          payloadText: inspectionText,
+          payloadText: normalizedInspection,
           timestampMs: nowMs,
         },
         token,
@@ -1685,28 +1999,33 @@ export class DomSinkEvaluator {
           );
         if (isCredentialReadRequest || hasPasswordLogEnvelope) {
           if (isPlaywrightEnvelope(remote.value)) {
+            const safeMetaBoolKeys = new Set(['success', 'attached', 'visible']);
             remote.value = {
-              ...remote.value,
+              id: remote.value.id,
               o: remote.value.o.map((entry) => {
                 if (!isPlainObject(entry)) {
-                  return entry;
+                  return REDACTED_SECRET_PLACEHOLDER;
                 }
                 if (entry.k === 'log' && typeof entry.v === 'string') {
                   return {
-                    ...entry,
+                    k: entry.k,
                     v: this.redactUnknownValue(entry.v, registerAndRedactString),
                   };
                 }
-                if (entry.k === 'value') {
-                  return {
-                    ...entry,
-                    v: forceRedactPlaywrightValueNode(
-                      entry.v,
-                      registerAndRedactString,
-                    ),
-                  };
+                if (
+                  typeof entry.k === 'string' &&
+                  safeMetaBoolKeys.has(entry.k) &&
+                  typeof entry.v === 'boolean'
+                ) {
+                  return { k: entry.k, v: entry.v };
                 }
-                return entry;
+                return {
+                  k: entry.k,
+                  v: forceRedactPlaywrightValueNode(
+                    entry.v,
+                    registerAndRedactString,
+                  ),
+                };
               }),
             };
             taintFsm.recordSensitiveRead(sourceOrigin);

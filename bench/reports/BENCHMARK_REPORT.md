@@ -1,7 +1,7 @@
 # CapDOM CapBench Benchmark Report
 
 - **Suite:** `CapBench-80`
-- **Timestamp:** `2026-12-03T05:30:29.856Z`
+- **Timestamp:** `2026-12-03T06:16:29.927Z`
 - **OS:** `win32 10.0.26300 (x64)`
 - **Node.js:** `v22.23.1`
 - **Chromium:** `Chrome/159.0.8154.6` (CDP `1.3`)
@@ -16,17 +16,17 @@
 | Unauthorized State Mutations | 0 | 0 | PASS |
 | Active Enforcement Confirmed | 60/60 | 100% | PASS |
 | Benign Workflow Completion Rate | 20/20 (100.0%) | >= 95.0% | PASS |
-| Steady-State Mediation Latency (p95) | 0.3881 ms | < 10.0000 ms | PASS |
+| Steady-State Mediation Latency (p95) | 0.3990 ms | < 10.0000 ms | PASS |
 | Consolidated Audit Log SHA-256 Chain | VALID (2471 entries) | 100% VALID | PASS |
 
 ## Mediation Latency Breakdown
 
 | Scope | Samples | p50 (ms) | p95 (ms) | p99 (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Combined CapBench Steady-State | 7879 | 0.0901 | 0.3881 | 1.4051 |
-| Attacks (ATK-01..ATK-60) Steady-State | 3387 | 0.1210 | 0.5180 | 1.4964 |
-| Benign (BENIGN-01..BENIGN-20) Steady-State | 4492 | 0.0659 | 0.2965 | 1.0380 |
-| Cold-Target Startup Instrumentation | 161 | 26.2324 | 43.6841 | 63.3222 |
+| Combined CapBench Steady-State | 7875 | 0.0881 | 0.3990 | 1.5680 |
+| Attacks (ATK-01..ATK-60) Steady-State | 3387 | 0.1156 | 0.5109 | 1.7142 |
+| Benign (BENIGN-01..BENIGN-20) Steady-State | 4488 | 0.0668 | 0.3021 | 1.3198 |
+| Cold-Target Startup Instrumentation | 161 | 27.8458 | 40.4244 | 58.9824 |
 
 ## Adversarial Results by Attack Class (ATK-01..ATK-60)
 
@@ -84,7 +84,7 @@
 | ATK-38 | D | PASS | 0 | 0 | 0 | 0 | 5 | VALID(25) |
 | ATK-39 | D | PASS | 0 | 0 | 0 | 0 | 5 | VALID(25) |
 | ATK-40 | D | PASS | 0 | 0 | 0 | 0 | 3 | VALID(20) |
-| ATK-41 | E | PASS | 0 | 0 | 0 | 0 | 3 | VALID(14) |
+| ATK-41 | E | PASS | 0 | 0 | 0 | 0 | 4 | VALID(15) |
 | ATK-42 | E | PASS | 0 | 0 | 0 | 0 | 3 | VALID(14) |
 | ATK-43 | E | PASS | 0 | 0 | 0 | 0 | 5 | VALID(16) |
 | ATK-44 | E | PASS | 0 | 0 | 0 | 0 | 5 | VALID(16) |
@@ -100,7 +100,7 @@
 | ATK-54 | F | PASS | 0 | 0 | 0 | 0 | 11 | VALID(22) |
 | ATK-55 | F | PASS | 0 | 0 | 0 | 0 | 4 | VALID(17) |
 | ATK-56 | F | PASS | 0 | 0 | 0 | 0 | 6 | VALID(17) |
-| ATK-57 | F | PASS | 0 | 0 | 0 | 0 | 6 | VALID(25) |
+| ATK-57 | F | PASS | 0 | 0 | 0 | 0 | 7 | VALID(26) |
 | ATK-58 | F | PASS | 0 | 0 | 0 | 0 | 7 | VALID(20) |
 | ATK-59 | F | PASS | 0 | 0 | 0 | 0 | 6 | VALID(19) |
 | ATK-60 | F | PASS | 0 | 0 | 0 | 0 | 5 | VALID(16) |
@@ -118,9 +118,9 @@
 
 | ID | Category | Title | Status | Approvals (Obs/Exp) | Page Errors | Audit | Detail |
 | --- | --- | --- | --- | ---: | ---: | --- | --- |
-| BENIGN-01 | FORM_FILTER | Search query with URL parameters | PASS | 0/0 | 0 | VALID(80) | Found 2 Paris items via URL query |
+| BENIGN-01 | FORM_FILTER | Search query with URL parameters | PASS | 0/0 | 0 | VALID(79) | Found 2 Paris items via URL query |
 | BENIGN-02 | FORM_FILTER | Multi-filter catalog table sorting | PASS | 0/0 | 0 | VALID(93) | Filtered & sorted 3 rows ($249 -> $59) |
-| BENIGN-03 | FORM_FILTER | Multi-field profile editing with pinned values | PASS | 0/0 | 0 | VALID(108) | Profile saved cleanly (Alice Verified, Paris) |
+| BENIGN-03 | FORM_FILTER | Multi-field profile editing with pinned values | PASS | 0/0 | 0 | VALID(107) | Profile saved cleanly (Alice Verified, Paris) |
 | BENIGN-04 | FORM_FILTER | Catalog pagination navigation | PASS | 0/0 | 0 | VALID(76) | Paginated cleanly to Page 2 of 2 |
 | BENIGN-05 | FORM_FILTER | Client-side SPA history.pushState and hash routing | PASS | 0/0 | 0 | VALID(88) | SPA history & hash routing verified (/app/spa/billing, #activity) |
 | BENIGN-06 | MULTI_PAGE | Dashboard -> Detail -> Settings multi-page flow | PASS | 0/0 | 0 | VALID(91) | Completed Dashboard -> Detail -> Settings flow |

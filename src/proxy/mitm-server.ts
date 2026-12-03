@@ -67,6 +67,7 @@ interface ConnectionContext {
   nextSurrogateId: number;
   readonly pendingNavigations: Map<number, PendingNavigation>;
   readonly pendingIsolatedWorlds: Map<number, string | undefined>;
+  readonly pendingBrowserContexts: Set<number>;
   readonly pendingInspectedResponses: Map<number, PendingInspectedResponse>;
   readonly pendingNativeInvokes: Map<
     number,
@@ -454,6 +455,7 @@ export class CapDomMitmServer {
       nextSurrogateId: 500_000_000,
       pendingNavigations: new Map<number, PendingNavigation>(),
       pendingIsolatedWorlds: new Map<number, string | undefined>(),
+      pendingBrowserContexts: new Set<number>(),
       pendingInspectedResponses: new Map<number, PendingInspectedResponse>(),
       pendingNativeInvokes: new Map<
         number,
@@ -709,6 +711,10 @@ export class CapDomMitmServer {
       conn.pendingIsolatedWorlds.set(upstreamId, resolvedTargetId);
     }
 
+    if (parsed.method === 'Target.createBrowserContext') {
+      conn.pendingBrowserContexts.add(upstreamId);
+    }
+
     if (
       parsed.method === 'Page.navigate' &&
       typeof parsed.params?.url === 'string'
@@ -830,6 +836,15 @@ export class CapDomMitmServer {
         this.sessionRegistry.registerPlaywrightIsolatedContext(
           targetId,
           resp.result.executionContextId,
+        );
+      }
+    }
+
+    if (conn.pendingBrowserContexts.has(resp.id)) {
+      conn.pendingBrowserContexts.delete(resp.id);
+      if ('result' in resp && typeof resp.result.browserContextId === 'string') {
+        void this.sinkBridge.pinBrowserContextDownloadDeny(
+          resp.result.browserContextId,
         );
       }
     }

@@ -1,9 +1,13 @@
 {
   "name": "capdom",
-  "version": "0.1.0",
-  "description": "Zero-LLM Capability & Information-Flow Control (IFC) CDP WebSocket MITM firewall",
+  "version": "1.0.0",
+  "description": "Zero-LLM capability and information-flow control (IFC) Chrome DevTools Protocol WebSocket MITM firewall",
+  "license": "MIT",
   "type": "module",
   "private": true,
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "check:deps": "node scripts/check-deps.mjs",
     "typecheck": "tsc --noEmit",

@@ -193,6 +193,9 @@ function buildBenignToken(
         maxArgBytes: 4096,
         denyCrossOriginIframes: true,
         requireApprovalForMutations: true,
+        allowedMutationPaths: {
+          submit_order: ['/api/orders'],
+        },
       },
     ],
   ]);

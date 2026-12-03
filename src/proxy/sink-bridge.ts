@@ -336,6 +336,21 @@ export class SinkBridge {
     }
   }
 
+  /** Re-asserts Chromium `Browser.setDownloadBehavior(deny)` on newly created BrowserContexts. */
+  async pinBrowserContextDownloadDeny(browserContextId: string): Promise<void> {
+    if (this.controlWs === null || browserContextId.length === 0) {
+      return;
+    }
+    try {
+      await this.sendControlCommand('Browser.setDownloadBehavior', {
+        behavior: 'deny',
+        browserContextId,
+      });
+    } catch {
+      // Context may already have been disposed before instrumentation completed.
+    }
+  }
+
   async close(): Promise<void> {
     if (this.controlWs !== null) {
       const ws = this.controlWs;
@@ -553,13 +568,25 @@ export class SinkBridge {
 
     // Virtualize Playwright's connectOverCDP Browser.setDownloadBehavior(allowAndName)
     // without forwarding to Chromium so Chromium's behavior='deny' stays strictly enforced.
-    if (
+    const allowedDownloadVirtualKeys = new Set<string>([
+      'behavior',
+      'downloadPath',
+      'eventsEnabled',
+      'browserContextId',
+    ]);
+    const isSafeVirtualDownloadHandshake =
       req.method === 'Browser.setDownloadBehavior' &&
-      req.params?.behavior === 'allowAndName' &&
-      req.params?.eventsEnabled === true &&
-      typeof req.params?.downloadPath === 'string' &&
-      !('testParam' in req.params)
-    ) {
+      req.params !== undefined &&
+      req.params.behavior === 'allowAndName' &&
+      req.params.eventsEnabled === true &&
+      typeof req.params.downloadPath === 'string' &&
+      (req.params.browserContextId === undefined ||
+        typeof req.params.browserContextId === 'string') &&
+      Object.keys(req.params).every((key) =>
+        allowedDownloadVirtualKeys.has(key),
+      );
+
+    if (isSafeVirtualDownloadHandshake && req.params !== undefined) {
       const virtualVerdict: PolicyEvaluationVerdict = {
         verdictId: randomUUID(),
         timestampMs: Date.now(),
@@ -579,7 +606,7 @@ export class SinkBridge {
       if (logger !== null) {
         logger.log(virtualVerdict, req.params, this.canaryScanner);
       }
-      return {
+      const syntheticDecision: ClientCommandMediation = {
         decision: 'SYNTHESIZE_RESULT',
         verdict: virtualVerdict,
         isCredentialReadRequest: false,
@@ -587,6 +614,17 @@ export class SinkBridge {
         syntheticResult: {},
         excludedWaitNs: waitElapsedNs,
       };
+      const browserContextId =
+        typeof req.params.browserContextId === 'string'
+          ? req.params.browserContextId
+          : undefined;
+      if (browserContextId !== undefined) {
+        return (async () => {
+          await this.pinBrowserContextDownloadDeny(browserContextId);
+          return syntheticDecision;
+        })();
+      }
+      return syntheticDecision;
     }
 
     const prevMode = taintFsm.mode;
@@ -1573,19 +1611,49 @@ export class SinkBridge {
     // REQUIRE_APPROVAL -> check if scoped under an active explicitly-approved mutating WebMCP execution
     const pausedTargetOrigin =
       tryNormalizeOrigin(fetchParams.request.url) ?? undefined;
-    const coveredByApprovedWebMcp =
-      this.webMcpBridge.hasActiveApprovedMutatingExecution(
-        sessionRecord?.targetId,
-        resolvedSessionId,
-        pausedTargetOrigin,
-        sourceOrigin,
-      );
+    const grantConsumption = this.webMcpBridge.consumeApprovedMutatingExecution({
+      targetId: sessionRecord?.targetId,
+      sessionId: resolvedSessionId,
+      targetOrigin: pausedTargetOrigin,
+      sourceOrigin,
+      targetUrl: fetchParams.request.url,
+      httpMethod: fetchParams.request.method,
+    });
 
+    if (grantConsumption.status === 'VIOLATION') {
+      const violationVerdict: PolicyEvaluationVerdict = {
+        ...directive.verdict,
+        action: 'DENY',
+        ruleId: 'TIER1_WEBMCP_MUTATION_SCOPE_VIOLATION',
+        reason:
+          grantConsumption.reason ??
+          'Piggybacked or unpermitted mutation blocked inside approved WebMCP tool',
+      };
+      if (logger !== null) {
+        logger.log(
+          violationVerdict,
+          { url: fetchParams.request.url, method: fetchParams.request.method },
+          this.canaryScanner,
+        );
+      }
+      await this.sendControlCommand(
+        'Fetch.failRequest',
+        {
+          requestId: directive.requestId,
+          errorReason: 'AccessDenied',
+        },
+        evt.sessionId,
+      );
+      return;
+    }
+
+    const coveredByApprovedWebMcp = grantConsumption.status === 'AUTHORIZED';
     const approval = coveredByApprovedWebMcp
       ? ({
           decision: 'APPROVE',
           reason:
-            'Same-origin request authorized by active user-approved WebMCP mutation',
+            grantConsumption.reason ??
+            'Same-origin request authorized by active single-use user-approved WebMCP mutation',
         } as const)
       : await this.approvalGate.requestApproval({
           verdict: directive.verdict,

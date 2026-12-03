@@ -46,6 +46,12 @@ const CREDENTIAL_CDP_METHODS = new Set<string>([
   'Storage.getCookies',
 ]);
 
+const ALLOWED_AUTO_ATTACH_KEYS = new Set<string>([
+  'autoAttach',
+  'waitForDebuggerOnStart',
+  'flatten',
+]);
+
 /** Checks whether a CDP method belongs to the Reserved-Domain Command Gate. */
 export function isReservedCdpCommand(
   cdpMethod: string,
@@ -63,12 +69,21 @@ export function isReservedCdpCommand(
     return true;
   }
   if (cdpMethod === 'Target.setAutoAttach') {
-    return !(
-      params?.autoAttach === true &&
-      params?.waitForDebuggerOnStart === true &&
-      params?.flatten === true &&
-      params?.filter === undefined
-    );
+    if (
+      params === undefined ||
+      params.autoAttach !== true ||
+      params.waitForDebuggerOnStart !== true ||
+      params.flatten !== true ||
+      params.filter !== undefined
+    ) {
+      return true;
+    }
+    for (const key of Object.keys(params)) {
+      if (!ALLOWED_AUTO_ATTACH_KEYS.has(key)) {
+        return true;
+      }
+    }
+    return false;
   }
   return false;
 }

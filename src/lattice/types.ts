@@ -66,6 +66,8 @@ export interface WebMcpToolScope {
   readonly denyCrossOriginIframes: true;
   /** Whether mutating / unverified tools always require explicit user approval. */
   readonly requireApprovalForMutations: boolean;
+  /** Optional per-tool allowlist of same-origin URL paths permitted within an approved mutating execution. */
+  readonly allowedMutationPaths?: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface OriginCapabilityGrant {

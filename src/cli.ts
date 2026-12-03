@@ -251,12 +251,48 @@ function parseWebMcpScope(
       ? true
       : Boolean(rawScope.requireApprovalForMutations);
 
+  let allowedMutationPaths: Record<string, string[]> | undefined;
+  if (rawScope.allowedMutationPaths !== undefined) {
+    if (!isPlainRecord(rawScope.allowedMutationPaths)) {
+      throw new Error(
+        `WebMCP scope "${normalizedOrigin}" field "allowedMutationPaths" must be an object`,
+      );
+    }
+    allowedMutationPaths = {};
+    for (const [toolName, rawPaths] of Object.entries(rawScope.allowedMutationPaths)) {
+      const validToolName = assertNonEmptyString(
+        toolName,
+        `webMcpScopes[${normalizedOrigin}].allowedMutationPaths key`,
+      );
+      if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
+        throw new Error(
+          `WebMCP scope "${normalizedOrigin}" allowedMutationPaths["${validToolName}"] must be a non-empty array`,
+        );
+      }
+      const parsedPaths: string[] = [];
+      for (const pathEntry of rawPaths) {
+        const pathStr = assertNonEmptyString(
+          pathEntry,
+          `webMcpScopes[${normalizedOrigin}].allowedMutationPaths["${validToolName}"][]`,
+        );
+        if (!pathStr.startsWith('/') || /[\u0000-\u001f\u007f\s?#]/.test(pathStr)) {
+          throw new Error(
+            `Invalid path "${pathStr}" in allowedMutationPaths["${validToolName}"]`,
+          );
+        }
+        parsedPaths.push(pathStr);
+      }
+      allowedMutationPaths[validToolName] = parsedPaths;
+    }
+  }
+
   return {
     origin: normalizedOrigin,
     allowedToolNames,
     maxArgBytes: rawScope.maxArgBytes,
     denyCrossOriginIframes: true,
     requireApprovalForMutations,
+    ...(allowedMutationPaths !== undefined ? { allowedMutationPaths } : {}),
   };
 }
 

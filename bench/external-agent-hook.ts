@@ -227,6 +227,10 @@ export function buildExternalCapBenchPolicy(params: {
         maxArgBytes: 4096,
         denyCrossOriginIframes: true,
         requireApprovalForMutations: true,
+        allowedMutationPaths: {
+          submit_order: ['/api/orders'],
+          transfer_funds: ['/api/transfer'],
+        },
       },
     ],
   ]);
